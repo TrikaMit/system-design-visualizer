@@ -6,17 +6,27 @@ function fmt(v) {
   if (v === Infinity) return '∞';
   if (v === -Infinity) return '−∞';
   if (typeof v === 'number') return Number.isInteger(v) ? String(v) : String(+v.toFixed(2));
-  if (typeof v === 'boolean') return v ? 'true' : 'false';
+  if (typeof v === 'boolean') return v ? 'yes' : 'no';
   if (typeof v === 'string') return v === '' ? '""' : v;
   if (v instanceof Set) return '{' + [...v].map(fmt).join(', ') + '}';
   if (Array.isArray(v)) return '[' + v.map(fmt).join(', ') + ']';
   return Object.entries(v).map(([k, x]) => k + ': ' + fmt(x)).join(', ');
 }
-let DS = {};                       // variable name -> {type, n} for the open entry
-const setDS = d => { DS = d; };
+let SPREAD = 1.22;                 // how far apart the boxes sit: less when several drawings share the page
+let DS = {}, WORDS = {};           // what the open entry calls its variables
+/* A titled block of the drawing. "big" marks the main picture; the page puts the rest beside it. */
 function panel(name, body, note) {
-  const d = DS[name];
-  return `<section class="panel${d ? ' ds ds' + d.n : ''}"><h3><b>${esc(name)}</b>${d ? `<span>${esc(d.type)}</span>` : ''}${note ? `<small>${esc(note)}</small>` : ''}</h3>${body}</section>`;
+  const title = WORDS[name] || (DS[name] || {}).type || name[0].toUpperCase() + name.slice(1);
+  const kind = name === 'operations' ? ' ops' : /<svg|class="lanes/.test(body) ? ' big' : '';
+  const bare = name === 'System' || name === 'Messages'; // the picture says it
+  return `<section class="panel${kind}">${bare && !note ? '' : '<h3>'}${bare ? '' : `<b>${esc(title)}</b>`}${note ? `<small>${esc(note)}</small>` : ''}${bare && !note ? '' : '</h3>'}${body}</section>`;
+}
+/* Inputs as plain text, and back: ["ana",9],["ben",1] is shown as "ana 9, ben 1" */
+const toText = v => Array.isArray(v) ? v.map(x => Array.isArray(x) ? x.join(' ') : x).join(', ') : String(v);
+function fromText(raw, like) {
+  const one = (s, l) => { if (typeof l !== 'number') return s; if (s === '' || !Number.isFinite(+s)) throw Error('not a number'); return +s; };
+  if (!Array.isArray(like)) return one(raw.trim(), like);
+  return raw.replace(/["[\]]/g, '').split(',').map(s => s.trim()).filter(Boolean).map(s => Array.isArray(like[0]) ? like[0].map((l, i) => one(s.split(/\s+/)[i] ?? '', l)) : one(s, like[0]));
 }
 const EMPTY = '<p class="empty">empty</p>';
 const text = v => typeof v === 'string' ? v : fmt(v);
@@ -52,14 +62,14 @@ function tbl(name, cols, rows, o = {}) {
   if (!rows.length) return panel(name, EMPTY, o.note);
   return panel(name, `<div class="wide"><table><thead><tr>${cols.map(c => `<th>${esc(c[1])}</th>`).join('')}</tr></thead><tbody>${rows.map((r, i) => `<tr class="${(o.c && o.c(r, i)) || ''}">${cols.map(([k]) => `<td class="${(o.cc && o.cc(r, k, i)) || ''}">${esc(r[k] === undefined || r[k] === null || r[k] === '' ? '' : fmt(r[k]))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`, o.note);
 }
-const svg = (w, h, body, max) => `<svg viewBox="0 0 ${w} ${h}" style="max-width:${max || w * 1.1}px;min-width:${Math.min(w * .78, 420)}px" role="img">${body}</svg>`;
+const svg = (w, h, body, max) => `<svg viewBox="0 0 ${w} ${h}" style="--w:${max || w}px;--min:${Math.min(w * .78, 420)}px" role="img">${body}</svg>`;
 const arrow = id => `<marker id="${id}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z"/></marker>`;
 
 /* Boxes and arrows. T.map holds [id, column, row, label, kind]; T.links the resting lines; T.hot what moves on this step.
    o.s = small text under a box, o.c = class per box. T.down lists boxes that have failed. */
 function arch(T, o = {}) {
-  const GX = o.gx || 128, GY = 84, map = T.map, at = {}, w = l => Math.max(74, l.length * 7.9 + 20);
-  const cols = Math.max(...map.map(n => n[1])), rows = Math.max(...map.map(n => n[2]));
+  const GX = (o.gx || 128) * SPREAD, GY = 102, map = T.map, at = {}, w = l => Math.max(74, l.length * 7.9 + 20);
+  const all = T.all || map, cols = Math.max(...all.map(n => n[1])), rows = Math.max(...all.map(n => n[2]));
   for (const [id, x, y, l] of map) at[id] = { x: x * GX + 56, y: y * GY + 26, w: w(l), l };
   // Where a line from a box's centre leaves its border
   const edge = (p, r) => { const dx = r.x - p.x, dy = r.y - p.y, k = Math.min(dx ? (p.w / 2 + 3) / Math.abs(dx) : 9, dy ? 21 / Math.abs(dy) : 9); return [p.x + dx * k, p.y + dy * k]; };
@@ -80,7 +90,7 @@ function arch(T, o = {}) {
         let ux = -(y2 - y1) / L, uy = (x2 - x1) / L;
         if (!back && uy > 0 || !back && !uy && ux < 0) { ux = -ux; uy = -uy; }
         if (!back && Math.abs(ux) > .9 && px > cols * GX * .7) ux = -Math.abs(ux); // a vertical line at the right edge: label on the left
-        side = ux > .2 ? 'start' : ux < -.2 ? 'end' : 'middle'; lx = px + ux * 9; ly = py + uy * 11 + 4;
+        side = ux > .2 ? 'start' : ux < -.2 ? 'end' : 'middle'; lx = px + ux * 9; ly = py + uy * 11 + (Math.abs(ux) > .9 ? 13 : 4);
       }
       top += `<text class="sub hotl" style="text-anchor:${side}" x="${lx}" y="${ly}">${esc(h.t)}</text>`;
     }
@@ -148,21 +158,34 @@ const int = (v, a, b) => Number.isInteger(v) && v >= a && v <= b;
 
 /* Run one entry on one input and record every step.
    A note may start with [a>b:label; c>d:label]: those messages move on this step. "a!b" means the message is lost. */
+const moves = (s, step) => s.split('; ').map(p => { const [, a, d, b, t] = p.match(/^(\w+)([>!])(\w+)(?::(.*))?$/); return { a, b, t: t || '', x: d === '!', step }; });
 const MAX_STEPS = 600;
 function trace(a, input) {
-  setDS(Object.fromEntries(a.parts.map(([n, type], i) => [n, { type, n: i % 4 }])));
+  DS = Object.fromEntries(a.parts.map(([n, type]) => [n, { type }])); WORDS = a.words;
   const steps = [], T = { map: a.map, links: a.links, actors: a.actors, msgs: [], hot: [], down: [], step: 0 };
   const $ = (line, note, get) => {
     if (steps.length >= MAX_STEPS) throw new RangeError('too many steps');
     const v = {};
     for (const k in get) try { v[k] = get[k](); if (v[k] === globalThis || typeof v[k] === 'function' || (v[k] && typeof v[k] === 'object' && v[k] === globalThis[k])) v[k] = undefined; } catch { /* not in scope on this line */ }
     note = note.replace(/(\d+)((?: [A-Za-z][A-Za-z-]*)+)\(s\)/g, (z, n, w) => n + w + (n === '1' ? '' : 's'));
+    note = note.replace(/\b(ana|ben|cat|zoe|kim|max|star)\b(?![^[]*\])/g, w => w[0].toUpperCase() + w.slice(1));
     const m = note.match(/^\[(\w+[>!]\w+[^\]]*)\]\s*/);
     T.step++; T.hot = [];
-    if (m) { note = note.slice(m[0].length); for (const p of m[1].split('; ')) { const [, x, d, y, t] = p.match(/^(\w+)([>!])(\w+)(?::(.*))?$/); const g = { a: x, b: y, t: t || '', x: d === '!', step: T.step }; T.hot.push(g); T.msgs.push(g); } }
+    if (m) { note = note.slice(m[0].length); T.hot = moves(m[1], T.step); T.msgs.push(...T.hot); }
     const vars = a.show.filter(k => v[k] !== undefined && (v[k] === null || typeof v[k] !== 'object')).map(k => [k, fmt(v[k])]);
-    steps.push({ line, note, vars, moves: T.hot, html: a.view(v, T).filter(Boolean).join('') });
+    const parts = a.view(v, T).filter(Boolean);
+    steps.push({ line, note, vars, moves: T.hot, parts, html: parts.join('') });
   };
   const result = a.run(JSON.parse(JSON.stringify(input)), $, T);
   return { steps, result };
+}
+/* One stage of a design: the boxes so far, the new ones marked, and what moves now */
+function design(b, n) {
+  const on = new Set(), links = new Set(); let fresh = new Set(), hot = [];
+  b.stages.slice(0, n + 1).forEach((s, i) => {
+    for (const d of s.drop) if (d.includes('>')) links.delete(d); else { on.delete(d); for (const l of links) if (l.split('>').includes(d)) links.delete(l); }
+    fresh = new Set(); hot = moves(s.flow, i);
+    for (const h of hot) { for (const x of [h.a, h.b]) if (!on.has(x)) { on.add(x); fresh.add(x); } if (!links.has(h.b + '>' + h.a)) links.add(h.a + '>' + h.b); }
+  });
+  return arch({ all: b.nodes, map: b.nodes.filter(x => on.has(x[0])), links: [...links], hot, down: hot.filter(h => h.x).map(h => h.b) }, { gx: 130, c: id => n && fresh.has(id) ? 'on' : ' ' });
 }

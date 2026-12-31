@@ -1,4 +1,4 @@
-=== backoff | Reliability | Retries: backoff and jitter
+=== backoff | client | Retries: backoff and jitter
 naive: Retry at once, or every second. All the clients that failed together come back together, and knock the server over again.
 idea: Wait longer after each failure: 1, 2, 4, 8 seconds. That gives the server room to recover. But clients that failed at the same moment still retry at the same moment. Jitter adds a random part to each wait, which spreads them out.
 use: Failures that pass by themselves: timeouts, 503, 429 | Every network call that is safe to repeat
@@ -16,6 +16,7 @@ in: strategy="fixed"; clients=8; capacity=5 => 8
 in: strategy="exponential"; clients=8; capacity=5 => 8
 in: strategy="exponential + jitter"; clients=8; capacity=5 => 5
 labels: Every second | 1, 2, 4 seconds | With jitter
+outcomes: 8 retries in the worst second | 8 retries in the worst second | 5 retries in the worst second
 check: int(clients,1,12)&&int(capacity,1,12) || 'Use 1 to 12 clients and a capacity of 1 to 12'
 view: lanes('retries',Array.from({length:clients},(_,c)=>['client '+(c+1),(T.at[c]||[]).map(a=>[a,null,'',c+1===client?'on':'cmp'])]),{lo:0,hi:8,ticks:8,unit:'seconds after the outage starts'}), load&&row('load',load,{bars:true,max:8,line:capacity,note:'dashed line: the most the server can take',c:(i,v)=>v>capacity?'bad':'ok',lab:i=>i+'s'})
 setup: T.at=[];
@@ -38,7 +39,7 @@ function retry(strategy: string, clients: number): number {
   }
   return Math.max(...load);   //< The worst second has ${Math.max(...load)} retries. ${strategy.includes('jitter')?'Spread out, so the server gets a chance to recover.':'Everyone arrives together, so the server is hit by the same wave again.'}
 }
-=== circuit-breaker | Reliability | Circuit breaker
+=== circuit-breaker | app | Circuit breaker
 naive: Keep calling a service that is down. Every request waits for the full timeout, your own threads fill up, and you go down too.
 idea: Count failures. After too many in a row the breaker opens, and calls fail at once without being sent. After a short wait it lets one test call through. If that works, the breaker closes and traffic returns. If not, it opens again.
 use: Calls to anything that can be slow or down: payment provider, database, another service
@@ -55,7 +56,8 @@ parts: results Result of each call
 in: service=["up","down","down","down","down","down","up","up"]; threshold=3; coolDown=2 => ["ok","failed","failed","failed","blocked","failed","blocked","ok"]
 in: service=["up","down","down","down","down","up","up"]; threshold=3; coolDown=2 => ["ok","failed","failed","failed","blocked","ok","ok"]
 labels: First test fails | First test works
-check: service.length<=12&&service.every(s=>s==='up'||s==='down')&&int(threshold,1,5)&&int(coolDown,1,5) || 'Use up to 12 of "up" and "down", with threshold and coolDown from 1 to 5'
+outcomes: 2 calls blocked early | 1 call blocked early
+check: service.length<=12&&service.every(s=>s==='up'||s==='down')&&int(threshold,1,5)&&int(coolDown,1,5) || 'Use up to 12 of "up" and "down". The other two numbers go from 1 to 5'
 view: arch(T,{name:'State',gx:190,c:id=>(state==='half-open'?'half':state)===id?(id==='open'?'bad':id==='half'?'on':'ok'):'',s:id=>({closed:'calls go through',open:'calls are blocked',half:'one test call'})[id]}), items('service is really',service,{c:(v,i)=>i===T.i?'on':i<T.i?'dim':''}), results&&items('results',results,{c:v=>v==='ok'?'ok':v==='blocked'?'dim':'bad'})
 call: callAll(service, threshold, coolDown)
 code:
@@ -86,7 +88,7 @@ function callAll(service: string[], threshold: number, coolDown: number): string
   });
   return results;   //< Calls that failed at once instead of waiting for a timeout: ${results.filter(r=>r==='blocked').length}.
 }
-=== fixed-window | Reliability | Rate limiting: fixed window
+=== fixed-window | gateway | Rate limiting: fixed window
 naive: Have no limit. One script can use up the capacity that everyone shares.
 idea: Cut time into windows, such as one per minute, and count requests in each. Over the limit, answer 429. The next window starts again from zero. That reset is also the weakness: a burst at the end of one window and another at the start of the next both get through.
 use: Simple limits where a brief double burst is harmless | A first version
@@ -101,6 +103,7 @@ parts: counts Counter per window; answers Answers
 in: times=[57,58,59,60,61,62,63]; limit=3; size=60 => [200,200,200,200,200,200,429]
 in: times=[5,10,15,20,70]; limit=3; size=60 => [200,200,200,429,200]
 labels: Burst across the edge | Limit inside one window
+outcomes: 6 of 7 allowed within 7 seconds | 4 of 5 allowed
 check: times.length<=14&&times.every((t,i)=>int(t,0,300)&&(!i||t>=times[i-1]))&&int(limit,1,20)&&int(size,5,120) || 'Use up to 14 rising times from 0 to 300 s'
 view: lanes('requests',[['allowed',T.r.filter(x=>x[1]===200).map(x=>[x[0],null,'','ok'])],['refused',T.r.filter(x=>x[1]===429).map(x=>[x[0],null,'','bad'])],['windows',Array.from({length:Math.ceil((times[times.length-1]+1)/size)},(_,i)=>[i*size,(i+1)*size,'window '+i,i===windowId?'win':'dim'])]],{lo:Math.max(0,times[0]-8),hi:Math.min(Math.ceil((times[times.length-1]+1)/size)*size,times[times.length-1]+8),unit:'seconds'}), counts&&kv('counts',counts,{hot:'window '+windowId,t:v=>v+' of '+limit}), answers&&items('answers',answers,{c:v=>v===200?'ok':'bad'})
 setup: T.r=[];
@@ -122,7 +125,7 @@ function check(times: number[], limit: number, size: number): number[] {
   }
   return answers;   //< ${answers.filter(a=>a===200).length} of ${times.length} allowed.
 }
-=== sliding-window | Reliability | Rate limiting: sliding window
+=== sliding-window | gateway | Rate limiting: sliding window
 naive: Use fixed windows and accept double bursts at the edges.
 idea: Always look back one full window from now. The exact way keeps the time of every request and counts those that are still inside. The cheap way keeps only two counters, this window and the last one. It assumes that last window's requests were spread evenly, and counts the part that still overlaps.
 use: Log: low limits where every request counts | Counter: large scale, where close enough is fine
@@ -138,6 +141,7 @@ pick: method=log,counter
 in: method="log"; times=[57,58,59,60,61,118]; limit=3; size=60 => [200,200,200,429,429,200]
 in: method="counter"; times=[57,58,59,60,61,118]; limit=3; size=60 => [200,200,200,429,200,200]
 labels: Log: exact | Counter: estimate
+outcomes: 4 of 6 allowed | 5 of 6 allowed
 check: times.length<=14&&times.every((t,i)=>int(t,0,300)&&(!i||t>=times[i-1]))&&int(limit,1,20)&&int(size,5,120) || 'Use up to 14 rising times from 0 to 300 s'
 view: lanes('requests',[['allowed',T.r.filter(x=>x[1]===200).map(x=>[x[0],null,'','ok'])],['refused',T.r.filter(x=>x[1]===429).map(x=>[x[0],null,'','bad'])],['looking at',time===undefined?[]:[[Math.max(0,time-size),time,'last '+size+' s','win']]]],{lo:0,hi:Math.max(size*2,times[times.length-1]),now:time,unit:'seconds'}), method==='log'?log&&items('log',log):counts&&kv('counts',counts), row('used',[used||0],{bars:true,max:limit+1,line:limit,note:'dashed line: the limit',lab:()=>'in the last window',c:()=>used>=limit?'bad':'ok'}), answers&&items('answers',answers,{c:v=>v===200?'ok':'bad'})
 setup: T.r=[];
@@ -167,7 +171,7 @@ function check(method: string, times: number[], limit: number, size: number): nu
   }
   return answers;   //< ${method==='log'?'The burst just after second 60 was stopped.':'The request at second 61 got through because the estimate had dropped just below the limit. The exact log would refuse it.'}
 }
-=== token-bucket | Reliability | Rate limiting: token bucket
+=== token-bucket | gateway | Rate limiting: token bucket
 naive: Allow exactly one request per second. A page that loads six things at once then breaks for a normal user.
 idea: Every user has a bucket of tokens. Each request takes one. Tokens drip back in at a steady rate, up to the size of the bucket. A full bucket allows a short burst, and the drip rate sets the long-term speed. You do not need a timer: work out the refill from the time since the last request.
 use: Public APIs, where short bursts are normal | You want one simple rule for bursts and for the long run
@@ -182,7 +186,8 @@ parts: answers Answers
 in: times=[0,0,0,0,2,2,10]; size=3; perSecond=0.5 => [200,200,200,429,200,429,200]
 in: times=[0,1,2,3,4,5]; size=2; perSecond=1 => [200,200,200,200,200,200]
 labels: A burst, then a wait | Steady use
-check: times.length<=14&&times.every((t,i)=>int(t,0,300)&&(!i||t>=times[i-1]))&&int(size,1,12)&&perSecond>0&&perSecond<=10 || 'Use up to 14 rising times, a size of 1 to 12 and a refill of up to 10 per second'
+outcomes: 5 of 7 allowed | 6 of 6 allowed
+check: times.length<=14&&times.every((t,i)=>int(t,0,300)&&(!i||t>=times[i-1]))&&int(size,1,12)&&perSecond>0&&perSecond<=10 || 'Use up to 14 rising times, a bucket of 1 to 12 tokens and a refill of up to 10 per second'
 view: panel('bucket','<div class="pips">'+Array.from({length:size},(_,i)=>'<i class="'+(tokens===undefined||i<Math.floor(tokens)?'full':'')+'"></i>').join('')+'</div>',(tokens===undefined?size:+tokens.toFixed(2))+' of '+size+' tokens'), lanes('requests',[['allowed',T.r.filter(x=>x[1]===200).map(x=>[x[0]+x[2]*.12,null,'','ok'])],['refused',T.r.filter(x=>x[1]===429).map(x=>[x[0]+x[2]*.12,null,'','bad'])]],{lo:0,hi:Math.max(4,times[times.length-1]+1),now:time,unit:'seconds'}), answers&&items('answers',answers,{c:v=>v===200?'ok':'bad'})
 setup: T.r=[];const put=(t,a)=>T.r.push([t,a,T.r.filter(x=>x[0]===t).length]);
 call: check(times, size, perSecond)
@@ -204,7 +209,7 @@ function check(times: number[], size: number, perSecond: number): number[] {
   }
   return answers;   //< ${answers.filter(a=>a===200).length} of ${times.length} allowed.
 }
-=== failover | Reliability | Reliability, availability and fault tolerance
+=== failover | app | Reliability, availability and fault tolerance
 naive: Use the three words as if they meant the same.
 idea: Fault tolerance is about the machine: does the system keep running when a part breaks? Reliability is about the user: did my request do what it should? Availability is the share of time that the system answers. A system can fail over by itself and still lose payments, and a single server can run for two years without an error.
 use: Answering "what happens when this box dies?" | Choosing what to measure and promise
@@ -224,7 +229,8 @@ in: setup="one server"; failsAt=4; ticks=8 => [3,5,"never failed over"]
 in: setup="with replica"; failsAt=4; ticks=8 => [6,2,"failed over"]
 in: setup="replica and retries"; failsAt=4; ticks=8 => [8,0,"failed over"]
 labels: Reliable, not fault tolerant | One server, and it dies | Fault tolerant, not reliable | Both
-check: int(failsAt,1,99)&&int(ticks,1,12) || 'Use failsAt 1 to 99 and 1 to 12 ticks'
+outcomes: 0 failures, but no spare | It stays down | 2 payments lost, then it recovers | It recovers, 0 payments lost
+check: int(failsAt,1,99)&&int(ticks,1,12) || 'The server can die at tick 1 to 99. Use 1 to 12 ticks'
 view: arch(T,{gx:165,s:id=>id==='spare'&&setup==='one server'?'not there':id==='spare'&&T.sw?'now in charge':''}), results&&items('results',results,{c:v=>v==='paid'||v==='paid late'?'ok':v==='lost'?'bad':'cmp'}), kv('scores',{'users served':(served||0)+' of '+(tick||0)})
 setup: if(setup==='one server'){T.links=['users>main'];}
 call: run(setup, failsAt, ticks)
@@ -257,7 +263,7 @@ function run(setup: string, failsAt: number, ticks: number): [number, number, st
   const failover = hasReplica && failsAt + 2 <= ticks ? 'failed over' : 'never failed over';
   return [served, failed, failover];   //< ${setup==='one server'?(failed?'No spare, so it stays down: neither fault tolerant nor reliable.':'A perfect record, so users call it reliable. But nothing would catch it if it failed, so it is not fault tolerant.'):retries?'It survived the failure, and every user got what they asked for.':'It kept running, so it is fault tolerant. '+failed+' user(s) still lost a payment, so it is not fully reliable.'}
 }
-=== presigned-upload | APIs, files and security | Direct uploads with a presigned URL
+=== presigned-upload | files | Direct uploads with a presigned URL
 naive: Send the file through your server. Every byte is carried twice, and your servers spend their time passing data along.
 idea: Your server checks the user, then signs a short-lived permission: this file name, up to this size, until this time. The browser uploads straight to storage with that link. Storage recalculates the signature with the shared secret. If anything was changed, the signature does not match.
 use: Files above roughly 10 MB | Photos, video and documents from users
@@ -276,6 +282,7 @@ in: attempt="too late" => "pending"
 in: attempt="changed name" => "pending"
 in: attempt="too big" => "pending"
 labels: Normal upload | Link has expired | Name was changed | File is too big
+outcomes: Uploaded | Refused: too late | Refused: the link was changed | Refused: over 50 MB
 view: seq(T,{n:9}), url&&kv('url',{key:url.key,'max MB':url.maxMb,expires:url.expires+' min',signature:url.signature}), record&&kv('record',record,{c:(k,v)=>v==='uploaded'?'ok':v==='pending'?'cmp':''})
 call: upload(attempt)
 code:
@@ -302,7 +309,7 @@ function upload(attempt: string): string {
   record.status = 'uploaded';   //@ [s3>client:200; s3>api:event: file arrived; api>db:uploaded] The link checks out. Storage saves the file and tells the API, which updates the row.
   return record.status;
 }
-=== multipart-upload | APIs, files and security | Resumable uploads in parts
+=== multipart-upload | files | Resumable uploads in parts
 naive: Send a 5 GB file in one request. A dropped connection at 99% means starting again from zero.
 idea: Cut the file into parts and upload each one separately. Storage remembers which parts it has under an upload id. After a dropped connection, ask which parts arrived and send only the rest. When all are there, storage joins them into one file.
 use: Files above roughly 100 MB, or slow mobile connections | You want a progress bar
@@ -319,6 +326,7 @@ parts: stored Parts in storage
 in: parts=6; dropsAfter=4 => [6,10]
 in: parts=6; dropsAfter=99 => [6,6]
 labels: Connection drops | No problems
+outcomes: 6 parts sent, not 10 | 6 parts sent
 check: int(parts,1,12)&&int(dropsAfter,1,99) || 'Use 1 to 12 parts'
 view: arch(T,{gx:130,s:id=>id==='s3'&&T.id?'upload '+T.id:''}), row('file',Array.from({length:parts},(_,i)=>i+1),{lab:false,c:i=>T.done?'ok':stored&&stored.has(i+1)?'ok':T.lost===i+1?'bad':'',note:'green parts are in storage'}), row('parts sent',[sent||0,T.again||0],{bars:true,max:parts*2,lab:i=>['resume','start again'][i],c:i=>i?'bad':'ok'})
 call: upload(parts, dropsAfter)
@@ -342,7 +350,7 @@ function upload(parts: number, dropsAfter: number): [number, number] {
   const restartCost = dropsAfter < parts ? dropsAfter + parts : parts;   //! T.again=restartCost;T.done=1;   //@ [client>s3:complete, all ETags] All parts are there. Storage joins them into one file.
   return [sent, restartCost];   //< Sent ${sent} parts. Starting again from zero would have sent ${restartCost}.
 }
-=== pagination | APIs, files and security | Offset and cursor pagination
+=== pagination | app | Offset and cursor pagination
 naive: Return the whole list. It works until the list has a million rows.
 idea: Offset says "skip 3, give me 3". If a new post arrives at the top between two pages, everything moves down by one and you see a post twice. A cursor says "give me 3 that come after this one", which does not depend on how many rows are above it.
 use: Offset: small or rarely changing lists, or when people jump to page 5 | Cursor: feeds and anything that grows while being read
@@ -359,6 +367,7 @@ in: method="offset"; newPosts=1 => [6,5,4,4,3,2]
 in: method="cursor"; newPosts=1 => [6,5,4,3,2,1]
 in: method="offset"; newPosts=0 => [6,5,4,3,2,1]
 labels: Offset, with a new post | Cursor, with a new post | Offset, quiet list
+outcomes: 1 post shown twice | Every post shown once | Every post shown once
 check: int(newPosts,0,4) || 'Use 0 to 4 new posts'
 view: posts&&items('posts',posts,{c:v=>T.cur&&T.cur.includes(v)?'on':seen&&seen.includes(v)?'dim':v>6?'cmp':'',t:v=>'post '+v}), seen&&items('seen',seen,{t:v=>'post '+v,c:(v,i)=>seen.indexOf(v)<i?'bad':'ok'}), T.q&&kv('request',{GET:T.q})
 call: scroll(method, newPosts)
@@ -379,12 +388,12 @@ function scroll(method: string, newPosts: number): number[] {
     }
     seen.push(...rows);
     if (page === 0) {
-      for (let i = 1; i <= newPosts; i++) posts.unshift(6 + i);   //! T.cur=[];   //@ ${newPosts?newPosts+' new post(s) arrive at the top while the reader is still on page 1. Everything moves down.':'Nothing new arrives.'}
+      for (let i = 1; i <= newPosts; i++) posts.unshift(6 + i);   //! T.cur=[];   //@ ${newPosts?(newPosts===1?'1 new post arrives':newPosts+' new posts arrive')+' at the top while the reader is still on page 1. Everything moves down.':'Nothing new arrives.'}
     }
   }
   return seen;   //! T.cur=[];   //< ${new Set(seen).size<seen.length?'The reader saw '+(seen.length-new Set(seen).size)+' post(s) twice.':'Every post was seen once.'}
 }
-=== n-plus-one | APIs, files and security | The N + 1 query problem
+=== n-plus-one | app | The N + 1 query problem
 naive: Load the list, then load the details of each item inside a loop. Ten items make eleven queries.
 idea: Collect the ids first, then ask for all of them in one query. A dataloader does this for you: it waits until every item has said what it needs, removes repeats, and sends one query for the lot.
 use: GraphQL resolvers | Any ORM code that touches a related object inside a loop
@@ -402,6 +411,7 @@ pick: batching=true,false
 in: batching=false; venueIds=[7,8,7,9] => 5
 in: batching=true; venueIds=[7,8,7,9] => 2
 labels: One query per event | Batched
+outcomes: 5 queries for 4 events | 2 queries for 4 events
 check: venueIds.length>=1&&venueIds.length<=8&&venueIds.every(v=>int(v,1,99)) || 'Use 1 to 8 venue ids from 1 to 99'
 view: arch(T,{gx:150,s:id=>id==='db'?(queries||0)+' queries':''}), waiting&&items('waiting',waiting), result&&tbl('result',['event','venue'],venueIds.map((v,i)=>({event:'event '+(i+1),venue:result[i]||'?'})),{c:(r,i)=>i===T.i?'on':result[i]?'ok':''})
 call: loadEvents(batching, venueIds)
@@ -424,7 +434,7 @@ function loadEvents(batching: boolean, venueIds: number[]): number {
   venueIds.forEach((id, i) => { result[i] = 'venue ' + id; });
   return queries;   //< ${venueIds.length} events took ${queries} queries. It would still be 2 with a hundred events.
 }
-=== xss-csrf | APIs, files and security | XSS and CSRF: where to keep a login token
+=== xss-csrf | client | XSS and CSRF: where to keep a login token
 naive: Put the token in localStorage because it is easy to reach. Any script that gets onto your page can reach it too.
 idea: The two attacks need different things. XSS runs a script inside your page, so it can take whatever scripts can read. CSRF makes the browser send a request from another site, so it works on whatever the browser attaches by itself. localStorage is readable but never sent by itself. A cookie is sent by itself, and HttpOnly hides it from scripts.
 use: Deciding where a web app keeps its session | Explaining the cookie settings HttpOnly, Secure and SameSite
@@ -442,6 +452,7 @@ in: attack="CSRF"; storage="localStorage" => "safe"
 in: attack="CSRF"; storage="plain cookie" => "request accepted"
 in: attack="XSS"; storage="HttpOnly SameSite cookie" => "token safe"
 labels: XSS on localStorage | CSRF on localStorage | CSRF on a plain cookie | XSS on an HttpOnly cookie
+outcomes: Token stolen | Refused: no token sent | Forged request accepted | Token cannot be read
 view: seq(T,{n:6}), store&&kv('store',{'a script can read it':store.scriptCanRead?'yes':'no','browser sends it by itself':store.sentByItself?'yes':'no','also from other sites':store.sentFromOtherSites?'yes':'no'},{hot:T.look,c:(k,v)=>v==='yes'?'bad':'ok'})
 call: tryAttack(attack, storage)
 code:

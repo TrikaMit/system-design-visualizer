@@ -1,4 +1,4 @@
-=== bitly | Design questions | Bit.ly: a URL shortener
+=== bitly | question | Bit.ly: a URL shortener
 topics: cache-aside, btree-index, cdn, replication
 must: Shorten a long URL | Open a short link and be redirected | No two long URLs share a code | Redirect in under 100 ms, with far more reads than writes
 naive: Hash the long URL and keep the first six characters. Two URLs can give the same six, so every insert needs a check and maybe a retry.
@@ -17,6 +17,7 @@ parts: db Postgres; cache Redis cache
 in: steps=["shorten news.com/a","shorten shop.com/b","open 15ftgG","open 15ftgG","open zzz"] => ["15ftgG","15ftgH","302 news.com/a","302 news.com/a","404"]
 in: steps=["shorten a.com","open 15ftgG"] => ["15ftgG","302 a.com"]
 labels: Two links, three clicks | One link
+outcomes: The second click skips the database | The first click fills the cache
 check: opsOk(steps,/^(shorten [\w./:-]{3,24}|open \w{1,8})$/,8) || 'Write "shorten news.com/a" or "open 15ftgG"'
 view: ops(steps,T), arch(T,{gx:120,s:id=>id==='counter'?counter:''}), db&&kv('db',db,{hot:code}), cache&&kv('cache',cache,{hot:code})
 call: run(steps)
@@ -51,7 +52,7 @@ function run(steps: string[]): string[] {
     return '302 ' + url;
   });
 }
-=== dropbox | Design questions | Dropbox: file storage and sync
+=== dropbox | question | Dropbox: file storage and sync
 topics: presigned-upload, multipart-upload, client-push, cdn
 must: Upload and download files up to 50 GB | Share files with other people | Changes appear on all your devices | Uploads can resume, and availability matters more than consistency
 naive: Upload the whole file again after every edit. A one-word change in a 5 GB file costs 5 GB.
@@ -72,6 +73,7 @@ pick: cut=every 6 letters,where the content says
 in: cut="every 6 letters"; before="milk eggs bread rice tea"; after="oat milk eggs bread rice tea" => [5,5]
 in: cut="where the content says"; before="milk eggs bread rice tea"; after="oat milk eggs bread rice tea" => [6,1]
 labels: Fixed chunks | Content-defined chunks
+outcomes: 5 of 5 chunks uploaded | 1 of 6 chunks uploaded
 check: [before,after].every(s=>s.length>=1&&s.length<=40) || 'Use 1 to 40 characters'
 view: arch(T,{gx:138,s:id=>id==='s3'?(stored?stored.size:0)+' chunks':''}), T.old&&items('file before',T.old,{c:v=>pieces&&pieces.includes(v)?'ok':'dim',t:v=>v.replace(/ /g,'␣')}), pieces&&items('pieces',pieces,{c:v=>v===piece?'on':T.up.includes(v)?'bad':T.seen.includes(v)?'ok':'',t:v=>v.replace(/ /g,'␣'),note:'green is already stored'})
 setup: T.up=[];T.seen=[];
@@ -99,14 +101,14 @@ function sync(cut: string, before: string, after: string): [number, number] {
   for (const piece of pieces) {
     const print = hash(piece);
     if (stored.has(print)) {
-      continue;   //! T.seen.push(piece);   //< [laptop>api:have this one?; api>laptop:yes] The fingerprint of "${piece}" is already known. Skip it.
+      continue;   //! T.seen.push(piece);   //< [laptop>api:new?; api>laptop:yes] The fingerprint of "${piece}" is already known. Skip it.
     }
     stored.add(print);
-    uploaded++;   //! T.up.push(piece);   //@ [laptop>api:have this one?; api>laptop:no, here is a URL; laptop>s3:"${piece}"] "${piece}" is new. Upload it straight to S3.
+    uploaded++;   //! T.up.push(piece);   //@ [laptop>api:new?; api>laptop:no, here is a URL; laptop>s3:"${piece}"] "${piece}" is new. Upload it straight to S3.
   }
   return [pieces.length, uploaded];   //< [laptop>api:new chunk list; api>db:save list; api>phone:file changed] Uploaded ${uploaded} of ${pieces.length} chunks. The phone is told, and downloads only what it is missing.
 }
-=== ticketmaster | Design questions | Ticketmaster: booking a seat
+=== ticketmaster | question | Ticketmaster: booking a seat
 topics: distributed-lock, conditional-write, idempotency, inverted-index, cache-aside
 must: View events | Search events | Book a seat, and never sell it twice | Consistency for booking, availability for browsing | Cope with 10 million people on one event
 naive: Mark the seat as sold when the payment succeeds. People then type in their card details only to learn that the seat has gone.
@@ -125,6 +127,7 @@ parts: holds Holds in Redis; seats Seats in Postgres
 in: steps=["hold ana A1","hold ben A1","pay ana A1","hold ben A1"] => ["held","taken","sold","taken"]
 in: steps=["hold ana A1","wait 11","hold ben A1","pay ana A1","pay ben A1"] => ["held","11 min","held","refunded","sold"]
 labels: A normal sale | The hold runs out
+outcomes: Ana buys it, Ben is told early | Ben buys it, Ana is refunded
 check: opsOk(steps,/^((hold|pay) (ana|ben|cat) A[1-3]|wait \d{1,2})$/,9) || 'Write "hold ana A1", "pay ana A1" or "wait 11". Seats are A1 to A3'
 view: ops(steps,T), arch(T,{gx:128,s:id=>id==='api'?'minute '+(now||0):''}), holds&&kv('holds',holds,{t:h=>h.who+' until '+h.until,hot:T.seat}), seats&&kv('seats',seats,{t:v=>v||'available',c:(k,v)=>v?'ok':'',hot:T.seat})
 call: run(steps)
@@ -144,7 +147,7 @@ function run(steps: string[]): string[] {
       if (seats[seat] || holds[seat]) {
         return 'taken';   //< [user>api:hold ${seat}; api>redis:SET ${seat} NX; api>user:409] ${seat} is already ${seats[seat]?'sold':'held by '+holds[seat].who}. ${who} finds out now, before typing any card details.
       }
-      holds[seat] = { who, until: now + 10 };   //@ [user>api:hold ${seat}; api>redis:SET ${seat} NX EX 600; api>db:booking, in progress] ${who} has ${seat} until minute ${now+10}. The booking is saved as "in progress".
+      holds[seat] = { who, until: now + 10 };   //@ [user>api:hold ${seat}; api>redis:hold for 10 min; api>db:save booking] ${who} has ${seat} until minute ${now+10}. The booking is saved as "in progress".
       return 'held';
     }
     // Stripe says that the card was charged   //@ [user>api:pay; api>stripe:charge; stripe>api:webhook: paid] ${who} pays. Stripe confirms with a webhook.
@@ -154,11 +157,11 @@ function run(steps: string[]): string[] {
       return 'refunded';   //< [api>db:0 rows; api>stripe:refund] ${seats[seat]?'The seat already has an owner':'The hold ran out, and '+holds[seat].who+' has it now'}. Refuse the sale and refund ${who}.
     }
     seats[seat] = who;
-    delete holds[seat];   //@ [api>db:seat sold, booking confirmed; api>redis:delete hold; api>user:confirmed] One transaction marks the seat as sold and confirms the booking. The hold is no longer needed.
+    delete holds[seat];   //@ [api>db:mark sold; api>redis:delete hold; api>user:confirmed] One transaction marks the seat as sold and confirms the booking. The hold is no longer needed.
     return 'sold';
   });
 }
-=== news-feed | Design questions | News feed: fan-out
+=== news-feed | question | News feed: fan-out
 topics: job-queue, hot-keys, pagination, cache-aside, shard-keys
 must: Create posts | Follow people | See a feed of the people you follow, newest first | Feed loads in under 500 ms, and may be up to a minute old
 naive: Build the feed when it is opened: look up everyone you follow, fetch all their posts, and sort. With a thousand follows, that is a thousand lookups per page view.
@@ -177,6 +180,7 @@ parts: feeds Ready-made feeds; posts Posts
 in: steps=["post ana p1","post star p2","post ben p3","read zoe","read max"]; limit=3 => ["2 writes","0 writes","1 writes","p3 p2 p1","p2 p1"]
 in: steps=["post star p1","read zoe"]; limit=99 => ["5 writes","p1"]
 labels: Hybrid | Fan-out on write for everyone
+outcomes: No copies for the big account | 5 copies for one post
 check: opsOk(steps,/^(post (ana|ben|star) \w{1,4}|read (zoe|max|kim))$/,9)&&int(limit,1,99) || 'Write "post ana p1" (ana, ben, star) or "read zoe" (zoe, max, kim)'
 view: ops(steps,T), arch(T,{gx:122}), feeds&&kv('feeds',feeds,{t:v=>v.join(' ')||'empty',hot:T.who}), posts&&items('posts',posts,{t:p=>p.id+' by '+p.author,c:p=>T.star&&p.author==='star'?'on':''}), kv('feed writes',{total:T.total||0})
 call: run(steps, limit)
@@ -208,7 +212,7 @@ function run(steps: string[], limit: number): string[] {
     return merged.map(p => p.id).join(' ');   //< [read>reader:${merged.map(p=>p.id).join(' ')}] Merge the two lists by time and send the newest first.
   });
 }
-=== whatsapp | Design questions | WhatsApp: delivering messages
+=== whatsapp | question | WhatsApp: delivering messages
 topics: pubsub-routing, ws-heartbeat, l4-l7, presigned-upload
 must: Group chats of up to 100 people | Send and receive messages in under 500 ms | Get messages that were sent while offline, for up to 30 days | Never lose a message
 naive: Send the message straight to the other person's socket. If they are offline, or connected to a different server, it is lost.
@@ -227,6 +231,7 @@ parts: inbox Ben's inbox; phone Ben's phone shows
 in: steps=["send hi","ben offline","send dinner?","send at 7","ben online"] => ["delivered","off","stored","stored","2 from inbox"]
 in: steps=["send hi","send hello"] => ["delivered","delivered"]
 labels: Ben goes offline | Both online
+outcomes: 2 messages wait in the inbox | Both messages arrive
 check: opsOk(steps,/^(send [\w ?!.,']{1,14}|ben (offline|online))$/,9) || 'Write "send hi", "ben offline" or "ben online"'
 view: ops(steps,T), arch(T,{gx:150,s:id=>id==='ben'?(online===false?'offline':'online'):''}), inbox&&items('inbox',inbox,{t:m=>m.id+': '+m.text}), phone&&items('phone',phone,{c:()=>'ok'})
 call: run(steps)
@@ -259,7 +264,7 @@ function run(steps: string[]): string[] {
     return 'delivered';
   });
 }
-=== leetcode | Design questions | LeetCode: running code and a live leaderboard
+=== leetcode | question | LeetCode: running code and a live leaderboard
 topics: job-queue, client-push, queue-bursts, cache-aside
 must: List and view problems | Submit code and get a result within 5 seconds | Live leaderboard for a contest of 100,000 people | A bad submission must not harm the system
 naive: Run the submitted code inside the API server. An endless loop stops the server, and hostile code can read everything on it.
@@ -278,6 +283,7 @@ parts: solved Problems solved; board Leaderboard
 in: steps=["ana p1 passes","ben p1 loops","ben p1 passes","ana p2 fails","ben p2 passes"] => ["accepted","time limit","accepted","wrong answer","accepted","1. ben 2","2. ana 1"]
 in: steps=["ana p1 passes","ben p1 passes"] => ["accepted","accepted","1. ana 1","2. ben 1"]
 labels: Ben catches up | A tie, broken by time
+outcomes: Ben wins, 2 solved to 1 | Ana wins, because she was faster
 check: opsOk(steps,/^(ana|ben|cat) p[1-4] (passes|fails|loops)$/,9) || 'Write "ana p1 passes", with passes, fails or loops'
 view: ops(steps,T), arch({...T,map:T.map.map(m=>[m[0],m[1],m[2]+.35,m[3],m[4]])},{gx:140,s:id=>id==='box'?T.box||'':''}), board&&tbl('board',[['rank','rank'],['who','user'],['n','solved'],['score','score']],[...board].sort((a,b)=>b[1]-a[1]).map(([who,score],i)=>({rank:i+1,who,n:solved?.[who]?.size,score})),{c:r=>r.who===T.who?'on':''})
 call: contest(steps)
@@ -303,7 +309,7 @@ function contest(steps: string[]): string[] {
   const top = [...board].sort((a, b) => b[1] - a[1]); // ZRANGE … REV   //! T.who=undefined;T.i=steps.length;   //@ [user>api:GET /leaderboard; api>redis:ZRANGE 0 9 REV] The leaderboard is one read from Redis. The database is not involved.
   return [...verdicts, ...top.map(([who], i) => `${i + 1}. ${who} ${solved[who].size}`)];
 }
-=== rate-limiter | Design questions | Distributed rate limiter
+=== rate-limiter | question | Distributed rate limiter
 topics: token-bucket, fixed-window, sliding-window, circuit-breaker, consistent-hashing
 must: Identify clients by user, IP address or API key | Limit requests by rules that can change | Answer 429 with helpful headers | Add under 5 ms, at 1 million requests per second
 naive: Count in each gateway's own memory. With ten gateways, a client can get up to ten times the limit.
@@ -324,6 +330,7 @@ in: check="read then write"; redis="up"; ifDown="local limit" => [200,200]
 in: check="Lua script"; redis="up"; ifDown="local limit" => [200,429]
 in: check="Lua script"; redis="down"; ifDown="local limit" => ["200 (local)","200 (local)"]
 labels: Race for the last token | One atomic script | Redis is down
+outcomes: 2 requests pass on 1 token | 1 passes, 1 gets a 429 | Both pass, under a local limit
 view: arch(T,{gx:112,s:id=>id==='redis'&&redis==='up'&&tokens!==undefined?tokens+' tokens':''}), panel('bucket','<div class="pips">'+[0,1,2].map(i=>'<i class="'+(i<(tokens??1)?'full':'')+'"></i>').join('')+'</div>',(tokens??1)+' of 3 tokens left'), answers&&items('answers',answers,{c:v=>String(v).startsWith('200')?'ok':'bad'})
 call: twoRequests(check, redis, ifDown)
 code:
@@ -341,12 +348,12 @@ function twoRequests(check: string, redis: string, ifDown: string): (number | st
   }
 
   if (check === 'read then write') {
-    const seenByA = tokens;   //@ [a>redis:HMGET; redis>a:${tokens}] Gateway A reads the bucket: ${tokens} token.
-    const seenByB = tokens;   //@ [b>redis:HMGET; redis>b:${tokens}] Gateway B reads it too, before A has written anything back: ${tokens} token.
+    const seenByA = tokens;   //@ [a>redis:read; redis>a:${tokens}] Gateway A reads the bucket: ${tokens} token.
+    const seenByB = tokens;   //@ [b>redis:read; redis>b:${tokens}] Gateway B reads it too, before A has written anything back: ${tokens} token.
     for (const seen of [seenByA, seenByB]) {   //! const g=answers.length?'b':'a';
       if (seen >= 1) {
         tokens = seen - 1;
-        answers.push(200);   //@ [${g}>redis:HSET ${tokens}; ${g}>app] Gateway ${g.toUpperCase()} saw a token, writes back ${tokens} and allows the request.
+        answers.push(200);   //@ [${g}>redis:write ${tokens}; ${g}>app] Gateway ${g.toUpperCase()} saw a token, writes back ${tokens} and allows the request.
       } else {
         answers.push(429);
       }
@@ -358,7 +365,7 @@ function twoRequests(check: string, redis: string, ifDown: string): (number | st
     // EVAL: Redis runs the whole script before it does anything else
     const allowed = tokens >= 1;
     if (allowed) tokens--;
-    answers.push(allowed ? 200 : 429);   //@ [${gateway}>redis:run script; redis>${gateway}:${allowed?'allowed':'refused'}; ${gateway}>${allowed?'app:request':'user:429'}] Read, decide and write happen as one step inside Redis. ${allowed?'Gateway '+gateway.toUpperCase()+' gets the token.':'The token is gone, so gateway '+gateway.toUpperCase()+' answers 429 with a Retry-After header.'}
+    answers.push(allowed ? 200 : 429);   //@ [${gateway}>redis:run script; redis>${gateway}:${allowed?'allowed':'refused'}; ${gateway}>${allowed?'app':'user:429'}] Read, decide and write happen as one step inside Redis. ${allowed?'Gateway '+gateway.toUpperCase()+' gets the token.':'The token is gone, so gateway '+gateway.toUpperCase()+' answers 429 with a Retry-After header.'}
   }
   return answers;   //< One token, one request.
 }

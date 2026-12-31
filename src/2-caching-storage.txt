@@ -1,4 +1,4 @@
-=== cache-aside | Caching and reads | Cache-aside with LRU and TTL
+=== cache-aside | cache | Cache-aside with LRU and TTL
 naive: Send every read to the database. The same popular rows are fetched again and again.
 idea: The application checks the cache first. On a miss it reads the database and stores the answer for next time. The cache is small, so it drops the least recently used entry when full. A time limit (TTL) makes sure that a stale entry cannot live forever.
 use: Many reads of the same data, few changes | Slightly old data is acceptable for a short time
@@ -15,7 +15,8 @@ parts: entries Cache
 in: steps=["read a","read a","read b","read c","read a","write a 9","read a"]; size=2; ttl=60 => ["1","1","2","3","1","saved","9"]
 in: steps=["read a","wait 61","read a"]; size=2; ttl=60 => ["1","waited","1"]
 labels: Hits, eviction, then a write | An entry expires
-check: (opsOk(steps,/^(read [a-d]|write [a-d] \d{1,3}|wait \d{1,3})$/)&&int(size,1,4)&&int(ttl,1,999)) || 'Write "read a", "write a 9" or "wait 61". Keys are a to d, and size is 1 to 4'
+outcomes: 1 hit in 6 reads | 0 hits in 2 reads
+check: (opsOk(steps,/^(read [a-d]|write [a-d] \d{1,3}|wait \d{1,3})$/)&&int(size,1,4)&&int(ttl,1,999)) || 'Write "read a", "write a 9" or "wait 61". Keys are a to d, and the cache holds 1 to 4 entries'
 view: ops(steps,T), arch(T,{gx:150,s:id=>id==='app'?T.ms+' ms spent':id==='cache'?entries.size+' of '+size:''}), entries&&kv('entries',entries,{hot:key,t:v=>v.value+' until '+v.expires+'s',note:'oldest use first'}), kv('database rows',T.db)
 setup: T.ms=0;T.db={a:'1',b:'2',c:'3',d:'4'};
 call: run(steps, size, ttl)
@@ -56,7 +57,7 @@ function run(steps: string[], size: number, ttl: number): string[] {
     return read(key);
   });
 }
-=== cache-writes | Caching and reads | Write-through, write-back, write-around
+=== cache-writes | cache | Write-through, write-back, write-around
 naive: Write to the database and forget about the cache. Readers get the old value until it expires.
 idea: The strategies differ in where a write goes before the user hears "saved". Write-through updates the cache and the database, then answers. Write-back updates only the cache, answers, and copies to the database later. Write-around skips the cache and lets the next read load it.
 use: Write-through: reads must be fresh | Write-back: very many writes, and losing a few is acceptable | Write-around: written data is rarely read soon after
@@ -75,6 +76,7 @@ in: strategy="write-through"; steps=["write 5","write 6","crash","read"] => ["11
 in: strategy="write-back"; steps=["write 5","flush","write 6","crash","read"] => ["1 ms","1 saved","1 ms","lost 1","5"]
 in: strategy="write-around"; steps=["write 5","read","write 6","read"] => ["11 ms","5","11 ms","6"]
 labels: Write-through, then a crash | Write-back, then a crash | Write-around
+outcomes: Nothing lost in the crash | 1 saved write lost | Always correct, but reads miss more
 check: opsOk(steps,/^(write \d{1,3}|flush|crash|read)$/,9) || 'Use "write 5", "flush", "crash" and "read"'
 view: ops(steps,T), arch(T,{gx:150}), cache&&kv('cache',cache), db&&kv('db',db), dirty&&items('dirty',dirty,{c:()=>'bad'})
 call: run(strategy, steps)
@@ -109,12 +111,12 @@ function run(strategy: string, steps: string[]): string[] {
       return 'lost ' + lost;
     }
     if (cache.views === undefined) {
-      cache.views = db.views;   //@ [cache>app:miss; app>db:select views; app>cache:views = ${db.views}] Not cached. Read ${db.views} from the database and cache it.
+      cache.views = db.views;   //@ [cache>app:miss; app>db:read; app>cache:views = ${db.views}] Not cached. Read ${db.views} from the database and cache it.
     }
     return cache.views;   //< [cache>app:${cache.views}] The reader sees ${cache.views}.
   });
 }
-=== stampede | Caching and reads | Cache stampede and request coalescing
+=== stampede | cache | Cache stampede and request coalescing
 naive: Let every request that misses rebuild the entry. When a popular key expires, thousands of identical queries hit the database at once.
 idea: Remember which keys are already being fetched. The first request that misses starts the fetch. Everyone else who wants the same key waits for that same result instead of asking again.
 use: A few keys are very popular | Rebuilding an entry is slow, such as a feed or a big join
@@ -132,6 +134,7 @@ pick: coalesce=true,false
 in: coalesce=false; requests=["r1","r2","r3","r4","r5"] => 5
 in: coalesce=true; requests=["r1","r2","r3","r4","r5"] => 1
 labels: Everyone rebuilds | One rebuilds, the rest wait
+outcomes: 5 identical slow queries | 1 slow query, shared by all 5
 check: requests.length>=1&&requests.length<=8&&requests.every(r=>/^\w{1,6}$/.test(r))&&new Set(requests).size===requests.length || 'Use 1 to 8 different short names'
 view: arch(T,{gx:128,s:id=>id==='db'?queries+(queries===1?' query':' queries'):id==='cache'?(T.done?'filled':'expired'):''}), inflight&&kv('inflight',inflight,{t:v=>v.join(', ')+' waiting'}), row('database load',[queries],{bars:true,max:requests.length,lab:()=>'queries',c:()=>queries>1?'bad':'ok'}), served&&items('served',served,{c:()=>'ok'})
 call: expire(coalesce, requests)
@@ -154,7 +157,7 @@ function expire(coalesce: boolean, requests: string[]): number {
   served.push(...waiters);   //@ [app>users:feed] All ${waiters.length} requests get their answer.
   return queries;   //< The database ran the same slow query ${queries===1?'once':queries+' times'}.
 }
-=== cache-versioning | Caching and reads | Invalidation races and versioned keys
+=== cache-versioning | cache | Invalidation races and versioned keys
 naive: Delete the key after each write and assume that is the end of it.
 idea: A slow reader can fetch the old value, pause, and store it after the writer has already deleted the key. The old value is then cached again. With versioned keys, the version is part of the key. A write moves everyone to a new key, so a late store lands under a key that nobody reads.
 use: One entity per key, and changes must show up at once | CDN and browser caches that you cannot reliably clear
@@ -170,6 +173,7 @@ pick: scheme=delete,versioned
 in: scheme="delete" => "$750"
 in: scheme="versioned" => "$900"
 labels: Delete on write | Versioned keys
+outcomes: Reader gets the old price, $750 | Reader gets the new price, $900
 view: seq(T,{n:9}), cache&&kv('cache',cache,{c:(k,v)=>v==='$750'?'bad':''}), record&&kv('record',record)
 call: race(scheme)
 code:
@@ -199,7 +203,7 @@ function race(scheme: string): string {
   // 4. The next reader
   return cache[key()];   //< The next reader looks up ${key()} and gets ${cache[key()]}. ${scheme==='versioned'?'Correct.':'Wrong, and it stays wrong until the TTL runs out.'}
 }
-=== cdn | Caching and reads | CDN edge caching
+=== cdn | cdn | CDN edge caching
 naive: Serve everyone from one region. A user on the other side of the world waits for the full distance on every file.
 idea: A CDN keeps copies in many cities. The first request in a city fetches the file from your origin and leaves a copy at the edge. Everyone nearby then gets that copy. Distance is what you save, and no faster server can remove it.
 use: Images, video, scripts and public pages | The same response is wanted by many users in many places
@@ -216,6 +220,7 @@ parts: edges Edge copies
 in: requests=["sydney a.png","sydney a.png","tokyo a.png","sydney a.png"] => [205,5,175,5]
 in: requests=["virginia a.png","london a.png","london b.png","london a.png"] => [6,85,85,5]
 labels: Two far cities | Near and far
+outcomes: 2 of 4 requests skip the origin | 1 of 4 requests skips the origin
 check: opsOk(requests,/^(sydney|tokyo|london|virginia) [a-c]\.(png|mp4)$/,9) || 'Write "sydney a.png". Cities: sydney, tokyo, london, virginia. Files: a, b or c, .png or .mp4'
 view: items('requests',requests,{c:(v,i)=>i===T.i?'on':i<T.i?'dim':''}), arch(T,{gx:140,s:id=>id==='edge'&&city?city:id==='origin'?'Virginia':''}), edges&&kv('edges',edges,{hot:city,t:v=>[...v].join(', ')||'nothing yet'}), waits&&row('wait',waits,{bars:true,max:210,c:(i,v)=>v>50?'bad':'ok',note:'ms per request',lab:i=>i+1})
 call: load(requests)
@@ -237,7 +242,7 @@ function load(requests: string[]): number[] {
   });
   return waits;   //< ${waits.filter(w=>w===5).length} of ${waits.length} requests never reached the origin.
 }
-=== replication | Caching and reads | Replication: sync, semi-sync, async
+=== replication | shards | Replication: sync, semi-sync, async
 naive: Keep one database. It answers every read alone, and one disk failure loses everything.
 idea: Writes go to a leader, which copies them to followers that can serve reads. The choice is when the leader says "saved". Synchronous waits for every follower. Semi-synchronous waits for one. Asynchronous waits for none, so a crash can lose the last few writes.
 use: Many more reads than writes | You need a standby that is ready to take over
@@ -256,6 +261,7 @@ in: mode="sync"; writes=3; delays=[5,40] => [40,0]
 in: mode="semi-sync"; writes=3; delays=[5,40] => [5,0]
 in: mode="async"; writes=3; delays=[5,40] => [0,3]
 labels: Synchronous | Semi-synchronous | Asynchronous
+outcomes: 40 ms per write, 0 writes lost | 5 ms per write, 0 writes lost | 0 ms per write, 3 writes lost
 check: int(writes,1,8)&&delays.length===2&&delays.every(d=>int(d,1,200)) || 'Use 1 to 8 writes and two delays of 1 to 200 ms'
 view: arch(T,{gx:138,s:id=>id==='leader'?sent.length+' writes':id[0]==='f'?arrivals.filter(a=>a[+id[1]]<=clock).length+' writes':''}), lanes('timeline',[['leader',(sent||[]).map((s,i)=>[s,null,'write '+(i+1),'cmp'])],...delays.map((d,f)=>['follower '+(f+1),(arrivals||[]).map((a,i)=>[a[f],null,'',a[f]<=clock?'ok':'dim'])])],{lo:0,hi:writes*(mode==='sync'?Math.max(...delays)+1:mode==='async'?1:Math.min(...delays)+1)+Math.max(...delays),now:clock,unit:'ms. Grey copies are still on their way'}), waits&&row('waits',waits,{bars:true,max:45,lab:i=>'write '+(i+1),note:'ms until "saved"'})
 call: replicate(mode, writes, delays)
@@ -280,7 +286,7 @@ function replicate(mode: string, writes: number, delays: number[]): [number, num
   const lost = writes - Math.max(...got);
   return [waits[0], lost];   //< ${lost ? lost+' write(s) that the client was told were saved are gone.' : 'Nothing is lost: the new leader has every write.'}
 }
-=== btree-index | Storage and indexes | B-tree index lookup
+=== btree-index | database | B-tree index lookup
 naive: Read every page of the table and check each row. That is a full table scan.
 idea: A B-tree keeps the keys sorted in pages that point to other pages. Each page read rules out all but one branch. Real pages hold hundreds of keys, so three or four reads are enough for many millions of rows.
 use: Looking up a column by value | Ranges and sorting, such as "newest first" | The default choice when you are not sure
@@ -295,6 +301,7 @@ parts: page Page being read
 in: keys=[5,10,15,20,25,30,35,40,45,50,55,60,65]; target=45 => [3,5]
 in: keys=[5,10,15,20,25,30,35,40,45,50,55,60,65]; target=12 => [3,5]
 labels: Key exists | Key is missing
+outcomes: 3 pages read to find it | 3 pages read to rule it out
 check: keys.length>=4&&keys.every((k,i)=>int(k,0,999)&&(!i||k>keys[i-1]))&&int(target,0,999) || 'Use at least 4 rising keys from 0 to 999'
 setup: const leaves=[];for(let i=0;i<keys.length;i+=3)leaves.push({keys:keys.slice(i,i+3),children:[]});const first=p=>p.children.length?first(p.children[0]):p.keys[0];let level=leaves;while(level.length>1){const up=[];const size=level.length===4?2:3;for(let i=0;i<level.length;i+=size){const c=level.slice(i,i+size);up.push({keys:c.slice(1).map(first),children:c});}level=up;}const root=level[0];T.root=root;T.path=[];T.leaves=leaves;const show=p=>({label:p.keys.join(' | ')||'·',p,kids:p.children.map(show)});T.tree=show(root);
 view: gtree('index',T.tree,{c:t=>T.path[T.path.length-1]===t.p?'on':T.path.includes(t.p)?'cmp':'',path:t=>T.path.includes(t.p),note:'each box is one disk page'}), page&&row('page',page.keys,{lab:false,c:i=>page.keys[i]===target?'ok':page.children.length&&target>=page.keys[i]?'win':''}), row('pages read',[T.path.length,T.leaves.length],{bars:true,max:T.leaves.length,lab:i=>['index','full scan'][i],c:i=>i?'dim':'on'})
@@ -314,7 +321,7 @@ function lookup(root: Page, target: number): number {
   const found = page.keys.includes(target);   //@ This is a leaf. ${found?target+' is here, with a pointer to its row.':target+' would have to be here, and it is not. It does not exist.'}
   return pagesRead;   //< ${pagesRead} pages read. The gap to a full scan grows quickly as the table grows.
 }
-=== lsm-tree | Storage and indexes | LSM tree: how write-heavy databases store data
+=== lsm-tree | database | LSM tree: how write-heavy databases store data
 naive: Update each row where it sits on disk. Thousands of small random writes keep the disk busy moving around.
 idea: Writes only go to memory and to the end of a log file, both of which are fast. When the memory table fills, it is written out as one sorted file that never changes. Reads check memory first, then the files from newest to oldest. A background job merges files so that there are fewer to check.
 use: Far more writes than reads | Logs, metrics, messages, time series | Explaining why Cassandra takes writes so well
@@ -329,6 +336,7 @@ parts: memtable Memory table; log Write-ahead log; tables Sorted files, newest f
 in: steps=["put a 1","put b 2","put c 3","put a 9","get a","get c","get z"] => [null,null,null,null,"9","3","none"]
 in: steps=["put a 1","put b 2","put c 3","put a 4","put d 5","put e 6","put b 7","put f 8","put g 9","get b"] => [null,null,null,null,null,null,null,null,null,"7"]
 labels: Flush, then reads | Three files, then a merge
+outcomes: 1 file read, 1 skipped | 3 files merged into 1
 check: opsOk(steps,/^(put [a-z] \d{1,3}|get [a-z])$/,14) || 'Write "put a 1" or "get a"'
 view: ops(steps,T), T.s&&kv('memtable',T.s.memtable,{note:'up to 3 keys',hot:T.look==='mem'?key:undefined}), T.s&&items('log',T.s.log), T.s&&panel('tables',T.s.tables.length?T.s.tables.map((t,i)=>'<div class="chips fileln"><small>file '+(i+1)+'</small>'+[...t].map(([k,v])=>'<span class="chip '+(T.look===i?(k===key?'on':'win'):T.skip&&T.skip.includes(i)?'dim':'')+'">'+k+' '+v+'</span>').join('')+'</div>').join(''):'<p class="empty">no files yet</p>')
 call: (()=>{const store=new LsmStore();T.s=store;return steps.map((s,i)=>{T.i=i;T.look=null;T.skip=[];const [o,k,v]=s.split(' ');return o==='put'?(store.put(k,v),null):store.get(k)??'none'})})()
@@ -371,7 +379,7 @@ class LsmStore {
     return undefined;   //< ${key} is in none of the files.
   }
 }
-=== composite-index | Storage and indexes | Composite indexes and column order
+=== composite-index | database | Composite indexes and column order
 naive: Create one index per column. The database can then use one of them and must filter the rest by hand.
 idea: An index on (user, day) is sorted by user, then by day within each user. All of one user's rows sit together, already in date order. But rows for one day are scattered across users, so the index does not help a query that has only the day.
 use: Queries that filter on one column and sort or range on another | "This user's latest posts", "this customer's orders in May"
@@ -388,6 +396,7 @@ in: query="user = ben" => [4,3]
 in: query="user = ben and day >= 3" => [3,2]
 in: query="day = 3" => [9,3]
 labels: First column | Both columns | Second column only
+outcomes: 4 entries read for 3 matches | 3 entries read for 2 matches | 9 entries read for 3 matches
 view: index&&tbl('index',['user','day'],index.map(([user,day])=>({user,day})),{c:(r,i)=>i===T.at?'on':T.hits.includes(i)?'ok':T.seen.includes(i)?'dim':''}), row('entries read',[read||0,(T.hits||[]).length],{bars:true,max:9,lab:i=>['read','matched'][i],c:i=>i?'ok':'cmp'})
 setup: T.hits=[];T.seen=[];T.at=-1;
 call: search(query)
@@ -418,9 +427,9 @@ function search(query: string): [number, number] {
       if (entry[1] === 3) matched.push(entry);   //! if(entry[1]===3)T.hits.push(read-1);   //@ Entry (${entry}): ${entry[1]===3?'a match.':'not day 3.'} Day 3 is scattered, so every entry has to be read.
     }
   }
-  return [read, matched.length];   //! T.at=-1;   //< Read ${read} entries to find ${matched.length} match(es).
+  return [read, matched.length];   //! T.at=-1;   //< Read ${read} entries to find ${matched.length} that match.
 }
-=== geohash | Storage and indexes | Geohash: finding things nearby
+=== geohash | database | Geohash: finding things nearby
 naive: Index latitude and longitude separately. The latitude index returns a strip around the whole planet.
 idea: Cut the map into four squares, then cut each square into four again, and write down which one you are in each time. Places in the same small square share the same prefix. "Nearby" becomes a prefix search, which an ordinary B-tree does well.
 use: Drivers, restaurants or shops near a point | You want to reuse a normal database index
@@ -435,7 +444,8 @@ parts: ids Cell id of each place; found Found
 in: x=3; y=5; depth=2 => ["cafe","deli","park","pub"]
 in: x=6; y=1; depth=2 => ["gym","park"]
 labels: Near a border | In a corner
-check: int(x,0,7)&&int(y,0,7)&&int(depth,1,3) || 'Use x and y from 0 to 7 and a depth of 1 to 3'
+outcomes: 4 places in 9 cells | 2 places nearby
+check: int(x,0,7)&&int(y,0,7)&&int(depth,1,3) || 'Use positions from 0 to 7 and a cell id of 1 to 3 digits'
 setup: T.P={cafe:[2,4],deli:[4,5],pub:[1,6],gym:[7,0],park:[5,2],zoo:[0,0]};const places=T.P;T.cells=[];T.x=x;T.y=y;T.d=depth;
 view: tbl('map',[0,1,2,3,4,5,6,7].map(c=>['c'+c,'x'+c]),Array.from({length:8},(_,r)=>Object.fromEntries(Array.from({length:8},(_,c)=>['c'+c,(Object.entries(T.P).find(([,p])=>p[0]===c&&p[1]===r)||[])[0]||(c===T.x&&r===T.y?'you':'·')]))),{cc:(r,k,i)=>{const c=+k[1],s=8/2**T.d,id=Math.floor(c/s)+','+Math.floor(i/s);return c===T.x&&i===T.y?'on':T.cells[T.cells.length-1]===id?'cmp':T.cells.includes(id)?'win':''}}), ids&&kv('ids',ids,{c:k=>found&&found.includes(k)?'ok':''}), found&&items('found',found,{c:()=>'ok'})
 call: nearby(x, y, depth, places)
@@ -466,7 +476,7 @@ function nearby(x: number, y: number, depth: number, places: Record<string, [num
   }
   return found.sort();   //< Found ${found.join(', ')||'nothing'}. The last step would be to sort by exact distance.
 }
-=== inverted-index | Storage and indexes | Inverted index: full-text search
+=== inverted-index | database | Inverted index: full-text search
 naive: Run LIKE '%word%'. The database reads every character of every row, because a normal index only helps with the start of a value.
 idea: Turn the data around. Instead of listing the words in each document, list the documents for each word. A search for two words then takes two lookups and keeps the documents that are in both lists.
 use: Search boxes over posts, events or products | Anything beyond an exact match or a prefix
@@ -481,6 +491,7 @@ parts: index Word to documents; hits Documents that match
 in: docs=["Taylor Swift live in London","Swift coding workshop","Live jazz in London"]; query="london live" => [0,2]
 in: docs=["Taylor Swift live in London","Swift coding workshop","Live jazz in London"]; query="Swift" => [0,1]
 labels: Two words | One word
+outcomes: 2 of 3 documents match | 2 of 3 documents match
 check: docs.length>=1&&docs.length<=5&&docs.every(d=>d.length<=60)&&query.trim().length>0 || 'Use 1 to 5 documents of up to 60 characters, and a query'
 view: items('documents',docs,{t:(v,i)=>i+': '+v,c:(v,i)=>hits?(hits.includes(i)?'ok':'dim'):i===d?'on':''}), index&&kv('index',index,{hot:term,t:v=>v.join(', ')}), hits&&items('hits',hits,{c:()=>'ok'})
 call: search(docs, query)
@@ -504,7 +515,7 @@ function search(docs: string[], query: string): number[] {
   }
   return hits ?? [];   //< No document text was read during the search.
 }
-=== sql-vs-partitions | Storage and indexes | Why sharded SQL is hard and Cassandra is not
+=== sql-vs-partitions | shards | Why sharded SQL is hard and Cassandra is not
 naive: Say "NoSQL scales and SQL does not". The real difference is how many machines one operation has to involve.
 idea: One order touches three tables. On a single SQL server that is one local transaction. Once the tables are sharded, the rows live on different machines, so the machines must agree before anything commits. Cassandra avoids this by design: you copy everything one query needs into one partition, so one operation goes to one partition.
 use: Choosing a database for a large system | Explaining why ACID gets expensive across machines
@@ -523,6 +534,7 @@ in: store="one SQL server" => [1,1]
 in: store="sharded SQL" => [3,2]
 in: store="Cassandra" => [1,1]
 labels: One SQL server | Sharded SQL | Cassandra
+outcomes: 1 machine, 1 round trip | 3 machines, 2 round trips | 1 partition, 1 round trip
 view: arch(T,{gx:150,s:id=>id==='app'?'':(T.on&&T.on[id])||''}), nodes&&items('nodes',nodes,{t:v=>'node '+(+v[1]+1)}), kv('cost of one order',{machines:nodes?nodes.size:0,'round trips':roundTrips??0,'can check stock safely':T.safe||'–'},{c:(k,v)=>k==='machines'&&v>1||v==='not by itself'?'bad':'ok'})
 call: placeOrder(store)
 code:
@@ -539,12 +551,12 @@ function placeOrder(store: string): [number, number] {
     roundTrips++;   //! T.safe='yes';   //@ [app>n0:commit; app>n1:commit; app>n2:commit] Only when all three have promised can they commit. Until then, the rows stay locked.
   } else {
     const partition = { customer: 'ana', order: 7, item: 'hat', price: 20 };
-    nodes.add('n0');   //! T.on={n0:'ana: all her orders'};   //@ Copy everything the "my orders" page needs into one row, stored in ana's partition.
+    nodes.add('n0');   //! T.on={n0:'ana\'s orders'};   //@ Copy everything the "my orders" page needs into one row, stored in ana's partition.
     roundTrips = 1;   //! T.safe='not by itself';   //@ [app>n0:insert] One write to one partition. No other partition has to agree. The replicas of ana's partition also get it, and are not drawn here.
   }
   return [nodes.size, roundTrips];   //< ${store==='sharded SQL'?'Three machines and two round trips, with locks held in between. This is the cost that limits scaling.':store==='Cassandra'?'One partition, so ten times the machines can take about ten times the orders. Stock now needs its own solution.':'The simplest option, and enough for most systems.'}
 }
-=== shard-keys | Partitioning and writes | Choosing a shard key
+=== shard-keys | shards | Choosing a shard key
 naive: Pick whatever column is handy. A popular country or today's date then sends most of the traffic to one machine.
 idea: The shard key decides which machine each row goes to. A good key has many different values, spreads them evenly, and appears in your most common query, so that query needs only one shard.
 use: One database has run out of storage or write capacity, and you can show the numbers | Choosing a partition key in DynamoDB or Cassandra
@@ -564,6 +576,7 @@ in: key="user id (hash)" => [3,4,3,2]
 in: key="country (list)" => [8,2,1,1]
 in: key="day (range)" => [1,1,2,8]
 labels: Hash of the user id | Country | Day
+outcomes: 4 of 12 rows on the busiest shard | 8 of 12 rows on the busiest shard | 8 of 12 rows on the busiest shard
 view: counts&&row('counts',counts,{bars:true,max:9,lab:i=>'shard '+i,c:i=>i===shard?'on':counts[i]>5?'bad':'ok'}), arch(T,{gx:150,s:id=>id==='app'?'':counts?counts[+id[1]]+' rows':''})
 call: distribute(key)
 code:
@@ -587,7 +600,7 @@ function distribute(key: string): number[] {
   }
   return counts;   //< ${Math.max(...counts)} of 12 rows are on the busiest shard. ${key.startsWith('user')?'Close to even.':key.startsWith('country')?'Most users share one country, so one shard does most of the work.':'New rows always go to the last shard, so adding shards does not help writes.'}
 }
-=== consistent-hashing | Partitioning and writes | Consistent hashing and virtual nodes
+=== consistent-hashing | shards | Consistent hashing and virtual nodes
 naive: Use hash(key) % number of servers. Adding one server changes the answer for almost every key, so almost everything moves.
 idea: Put the servers and the keys on the same ring. A key belongs to the first server you meet going clockwise. A new server takes over only the stretch just before it, so every other key stays where it is. Giving each server several points on the ring, called virtual nodes, evens out the stretches.
 use: Spreading a cache or database over servers that come and go | Assigning users or documents to connection servers
@@ -603,7 +616,8 @@ helpers: hash
 in: servers=["E","F","G"]; added="H"; virtual=1 => [3,8]
 in: servers=["E","F","G"]; added="H"; virtual=4 => [3,8]
 labels: One point each | Four virtual nodes each
-check: servers.length>=1&&servers.length<=5&&new Set([...servers,added]).size===servers.length+1&&[...servers,added].every(s=>/^[A-Za-z0-9]{1,3}$/.test(s))&&int(virtual,1,6) || 'Use 1 to 5 servers with short, different names, and 1 to 6 virtual nodes'
+outcomes: 3 of 12 keys move, one server keeps 7 | 3 of 12 keys move, the busiest keeps 5
+check: servers.length>=1&&servers.length<=5&&new Set([...servers,added]).size===servers.length+1&&[...servers,added].every(s=>/^[A-Za-z0-9]{1,3}$/.test(s))&&int(virtual,1,6) || 'Use 1 to 5 servers with short, different names, and 1 to 6 points per server'
 view: ring('ring',(T.pts||[]).map(p=>({p:p.at,t:p.server,c:p.server===added?'on':'g'+(servers.indexOf(p.server)%4)})),T.keys.map(k=>({p:k.at,t:k.name,c:k===T.now||k.owner===added?'on':k.owner?'g'+(servers.indexOf(k.owner)%4):''})),{note:'walk clockwise from a key to find its server'}), owners&&kv('keys per server',owners), row('keys that moved',[moved||0,movedByModulo||0],{bars:true,max:12,lab:i=>['ring','modulo'][i],c:i=>i?'bad':'ok'})
 setup: T.keys=Array.from({length:12},(_,i)=>({name:'f'+i,at:hash('f'+i)%100}));T.pts=[];let owners={};const tally=ks=>{const o={};for(const s of [...servers,added])o[s]=0;for(const k of ks)if(k.owner)o[k.owner]++;return o};
 call: grow(servers, added, virtual)
@@ -640,7 +654,7 @@ function grow(servers: string[], added: string, virtual: number): [number, numbe
   });   //! T.now=null;
   return [moved, movedByModulo];   //< On the ring ${moved} of 12 keys moved, all of them to ${added}. With hash(key) % N, ${movedByModulo} would have moved.
 }
-=== hot-keys | Partitioning and writes | Splitting a hot key
+=== hot-keys | shards | Splitting a hot key
 naive: Add more shards. The viral post is still one key, so it still lives on one shard.
 idea: Store the counter as several smaller counters: post42-0, post42-1 and so on. Each write picks one of them at random, so the load spreads over several shards. To read the total, add them all up.
 use: Likes, views and other values you can add up | One key gets more writes than a single shard can take
@@ -657,7 +671,8 @@ parts: counters Counters; load Writes per shard
 in: likes=9; splits=1 => [9,9,1]
 in: likes=9; splits=3 => [3,9,3]
 labels: One key | Three sub-keys
-check: int(likes,1,12)&&int(splits,1,6) || 'Use 1 to 12 likes and 1 to 6 splits'
+outcomes: One shard takes 9 of 9 writes | The busiest takes 3 of 9 writes
+check: int(likes,1,12)&&int(splits,1,6) || 'Use 1 to 12 likes, and split the key into 1 to 6'
 view: arch(T,{gx:150,s:id=>id==='app'?'':load?load[+id[1]]+' writes':''}), load&&row('load',load,{bars:true,max:likes,line:4,note:'dashed line: the most one shard can take',c:(i,v)=>v>4?'bad':'ok',lab:i=>'shard '+i}), counters&&kv('counters',counters,{hot:T.k})
 call: countLikes(likes, splits)
 code:
@@ -678,7 +693,7 @@ function countLikes(likes: number, splits: number): [number, number, number] {
   }
   return [Math.max(...load), total, reads];   //< The busiest shard took ${Math.max(...load)} of ${likes} writes, and reading the total took ${reads} read(s).
 }
-=== scatter-gather | Partitioning and writes | Cross-shard queries
+=== scatter-gather | shards | Cross-shard queries
 naive: Assume that sharding makes every query faster. Queries without the shard key get slower.
 idea: If the query includes the shard key, one shard has the whole answer. If it does not, every shard might have part of it, so you must ask all of them, wait for the slowest, and merge the results yourself.
 use: Deciding whether a query needs its own copy of the data | Explaining what sharding costs
@@ -696,6 +711,7 @@ pick: query=posts by ana,top posts
 in: query="posts by ana" => [["a1","a2"],8]
 in: query="top posts" => [["b1","c1","a1"],45]
 labels: Includes the shard key | Does not
+outcomes: 1 shard, 8 ms | 3 shards, 45 ms
 view: arch(T,{gx:150,s:id=>id==='api'?ms+' ms':T.sh?T.sh[+id[1]].who+', '+T.sh[+id[1]].ms+' ms':''}), T.sh&&tbl('rows on each shard',['shard','post','likes'],T.sh.flatMap((s,i)=>s.posts.map(([post,likes])=>({shard:i,post,likes}))),{c:r=>T.asked.includes(r.shard)?(partial&&partial.some(p=>p[0]===r.post)?'ok':'win'):'dim'}), partial&&items('partial',partial,{t:p=>p[0]+' '+p[1]})
 setup: T.asked=[];
 call: ask(query)
@@ -721,7 +737,7 @@ function ask(query: string): [string[], number] {
   const top = partial.slice(0, 3).map(([id]) => id);   //@ Merge and sort in the API: ${top.join(', ')}.
   return [top, ms];   //< ${ms} ms, set by the slowest shard, and all three shards did work.
 }
-=== resharding | Partitioning and writes | Resharding without downtime
+=== resharding | shards | Resharding without downtime
 naive: Take the system offline, copy everything, and switch it back on. For a big dataset that is hours of downtime.
 idea: Move one range of keys at a time while the system stays up. New writes go to both the old and the new shard. A background job copies the older rows. Each row has a version, so a slow copy can never overwrite a newer write. Readers try the new shard first, then the old one.
 use: A shard is full or too hot, and the system must stay online | Moving to a different database or schema
@@ -737,6 +753,7 @@ parts: old Old shard; next New shard; carried Held by the copy job
 in: steps=["pick up a","write a 9","put down a","read a","pick up b","put down b","read b"] => ["v1","v2","rejected","9","v1","copied","5"]
 in: steps=["read a","write a 7","read a"] => ["1","v2","7"]
 labels: A write during the copy | Reads before the copy
+outcomes: The newer write survives | Reads fall back to the old shard
 check: opsOk(steps,/^((pick up|put down|read) [ab]|write [ab] \d{1,3})$/,10) || 'Use "pick up a", "put down a", "write a 9" and "read a", with keys a or b'
 view: ops(steps,T), arch(T,{gx:128}), old&&kv('old',old,{t:v=>v.value+' (v'+v.version+')'}), next&&kv('next',next,{t:v=>v.value+' (v'+v.version+')'}), carried&&kv('carried',carried,{t:v=>v.value+' (v'+v.version+')'})
 call: migrate(steps)
@@ -772,7 +789,7 @@ function migrate(steps: string[]): string[] {
     return (next[key] ?? old[key]).value;   //< [app>next:get ${key}${next[key]?'':'; app>old:get '+key}] ${next[key]?'The new shard has it.':'Not on the new shard yet, so fall back to the old one.'}
   });
 }
-=== queue-bursts | Partitioning and writes | Absorbing bursts: queues and load shedding
+=== queue-bursts | queue | Absorbing bursts: queues and load shedding
 naive: Write straight to the database. A short spike above its limit makes every request time out.
 idea: A queue accepts work faster than the database can handle it, then feeds the database at a steady rate. That works for a burst. If work keeps arriving faster than it leaves, the queue only grows. A length limit turns that slow failure into a quick, honest "try again later".
 use: Traffic comes in spikes | The work may be done a little later
@@ -790,6 +807,7 @@ in: arrivals=[2,9,8,1,0,0,0]; perTick=4; limit=12 => [20,0,9]
 in: arrivals=[6,6,6,6,6,6]; perTick=4; limit=6 => [24,6,6]
 in: arrivals=[6,6,6,6,6,6]; perTick=4; limit=99 => [24,0,12]
 labels: A short burst | Always too much, with a limit | Always too much, no limit
+outcomes: The queue empties, 0 refused | 6 refused, 6 still waiting | 0 refused, 12 still waiting
 check: arrivals.length<=12&&arrivals.every(a=>int(a,0,20))&&int(perTick,1,20)&&int(limit,1,99) || 'Use up to 12 arrival counts of 0 to 20'
 view: arch(T,{gx:138,s:id=>id==='queue'?depth+' waiting':id==='db'?perTick+' per tick':''}), row('arrivals',arrivals,{bars:true,max:12,line:perTick,note:'dashed line: what the database can do per tick',c:i=>i===T.t?'on':i<T.t?'dim':'',lab:i=>i+1}), history&&row('history',history,{bars:true,max:Math.min(limit,14),c:(i,v)=>v>=limit?'bad':'cmp',lab:i=>i+1})
 call: absorb(arrivals, perTick, limit)
@@ -797,7 +815,7 @@ code:
 function absorb(arrivals: number[], perTick: number, limit: number): [number, number, number] {
   let depth = 0, done = 0, rejected = 0;
   const history: number[] = [];
-  arrivals.forEach((arriving, t) => {   //! T.t=t;   //@ Tick ${t+1}: ${arriving} writes arrive.
+  arrivals.forEach((arriving, t) => {   //! T.t=t;   //@ Tick ${t+1}: ${arriving===1?'1 write arrives':arriving+' writes arrive'}.
     const working = Math.min(perTick, depth + arriving);
     depth += arriving - working;
     done += working;   //@ [queue>db:${working} writes] The database handles ${working}. That leaves ${depth} waiting.
@@ -809,7 +827,7 @@ function absorb(arrivals: number[], perTick: number, limit: number): [number, nu
   });
   return [done, rejected, Math.max(...history)];   //< ${done} done, ${rejected} refused, ${depth} still waiting. ${depth?'The queue is not catching up, so this is not a burst. It needs more capacity.':'The queue emptied, so it did its job.'}
 }
-=== write-batching | Partitioning and writes | Batching writes
+=== write-batching | queue | Batching writes
 naive: Run one UPDATE for every like. A thousand likes on one post are a thousand transactions on the same row.
 idea: Collect events for a short window, add them up per key, and write each total once. The database does one update per key per window, however many events there were. The events come from a durable log, so a crash means reading them again rather than losing them.
 use: Many small updates to the same few keys | Counters, metrics and view counts
@@ -826,6 +844,7 @@ parts: batch Totals in memory; saved Database
 in: likes=["p1","p1","p2","p1","p1","p1","p2","p1"]; windowSize=4 => [4,{"p1":6,"p2":2}]
 in: likes=["p1","p2","p3","p4"]; windowSize=2 => [4,{"p1":1,"p2":1,"p3":1,"p4":1}]
 labels: A viral post | Nothing repeats
+outcomes: 8 likes, 4 writes | 4 likes, 4 writes
 check: likes.length<=14&&likes.every(l=>/^p\d$/.test(l))&&int(windowSize,1,14) || 'Use up to 14 posts named p0 to p9'
 view: items('likes',likes,{c:(v,i)=>i===T.i?'on':i<T.i?'dim':''}), arch(T,{gx:145,s:id=>id==='db'?(writes||0)+' writes':''}), batch&&kv('batch',batch), saved&&kv('saved',saved), row('likes against writes',[T.i===undefined?0:Math.min(likes.length,T.i+1),writes||0],{bars:true,max:likes.length,lab:i=>['likes','writes'][i],c:i=>i?'ok':'cmp'})
 call: count(likes, windowSize)

@@ -1,0 +1,377 @@
+{
+ "bitly": {
+  "id": "Link number",
+  "code": "Short code",
+  "steps": "Actions"
+ },
+ "dropbox": {
+  "piece": "Chunk",
+  "print": "",
+  "cut": "Cut the file",
+  "before": "File before",
+  "after": "File after",
+  "stored": "In storage",
+  "pieces": "Edited file"
+ },
+ "ticketmaster": {
+  "now": "Minute",
+  "steps": "Actions",
+  "holds": "Holds in Redis",
+  "seats": "Seats in Postgres"
+ },
+ "news-feed": {
+  "steps": "Actions",
+  "limit": "Big account from (followers)",
+  "feeds": "Ready-made feeds",
+  "writes": ""
+ },
+ "whatsapp": {
+  "online": "Ben is online",
+  "steps": "Actions"
+ },
+ "leetcode": {
+  "second": "Contest time (s)",
+  "steps": "Submissions"
+ },
+ "rate-limiter": {
+  "tokens": "Tokens left",
+  "check": "How it checks",
+  "redis": "Redis",
+  "ifDown": "If Redis is down"
+ },
+ "request-lifecycle": {
+  "ms": "Time so far (ms)",
+  "i": "Request",
+  "connected": "Connected",
+  "requests": "Requests",
+  "roundTrip": "Round trip (ms)",
+  "keepAlive": "Keep-alive"
+ },
+ "packet-hops": {
+  "hop": "",
+  "path": "Route"
+ },
+ "tcp-windows": {
+  "round": "Round trip",
+  "cwnd": "Congestion window (cwnd)",
+  "rwnd": "Receive window (rwnd)",
+  "threshold": "Slow start threshold",
+  "window": "Allowed to send",
+  "capacity": "Network capacity",
+  "rounds": "Round trips",
+  "limits": "Limits"
+ },
+ "lb-algorithms": {
+  "tick": "Tick",
+  "client": "Client",
+  "length": "Stays for (ticks)",
+  "pick": "Server chosen",
+  "algorithm": "Method",
+  "requests": "Requests: client and ticks"
+ },
+ "l4-l7": {
+  "server": "Goes to",
+  "path": "Path",
+  "layer": "Layer",
+  "requests": "Paths requested"
+ },
+ "dsr": {
+  "i": "Request",
+  "through": "Carried so far (KB)",
+  "mode": "Mode",
+  "requests": "Requests",
+  "requestKB": "Request size (KB)",
+  "responseKB": "Response size (KB)"
+ },
+ "vip-failover": {
+  "tick": "Tick",
+  "missed": "Heartbeats missed",
+  "failsAt": "Primary dies at tick",
+  "timeout": "Take over after (missed)",
+  "ticks": "Ticks to run"
+ },
+ "client-push": {
+  "at": "Happens at (ms)",
+  "sentAt": "",
+  "open": "",
+  "delay": "Delay (ms)",
+  "mode": "Method",
+  "updates": "Updates at (ms)",
+  "oneWay": "One-way delay (ms)",
+  "pollEvery": "Poll every (ms)"
+ },
+ "sse-resume": {
+  "lastId": "Last id the client saw",
+  "online": "Connected",
+  "id": "Event",
+  "events": "Events",
+  "dropAfter": "Drops after event",
+  "backAt": "Back at event"
+ },
+ "ws-heartbeat": {
+  "serverSeq": "Latest on the server",
+  "clientSeq": "Latest on the phone",
+  "events": "Events"
+ },
+ "pubsub-routing": {
+  "user": "",
+  "server": "",
+  "steps": "Actions"
+ },
+ "cache-aside": {
+  "now": "Time (s)",
+  "key": "Key",
+  "steps": "Actions",
+  "size": "Cache holds (entries)",
+  "ttl": "Time to live (s)",
+  "ms": ""
+ },
+ "cache-writes": {
+  "strategy": "Method",
+  "steps": "Actions",
+  "ms": ""
+ },
+ "stampede": {
+  "queries": "Database queries",
+  "coalesce": "Share one rebuild",
+  "requests": "Requests"
+ },
+ "cache-versioning": {
+  "scheme": "Method"
+ },
+ "cdn": {
+  "city": "City",
+  "requests": "Requests: city and file",
+  "total": ""
+ },
+ "replication": {
+  "clock": "Time (ms)",
+  "write": "Write",
+  "acked": "",
+  "lost": "Writes lost",
+  "mode": "Method",
+  "writes": "Writes",
+  "delays": "Follower delays (ms)"
+ },
+ "btree-index": {
+  "target": "Looking for",
+  "pagesRead": "Pages read",
+  "keys": "Keys",
+  "low": ""
+ },
+ "lsm-tree": {
+  "key": "Key",
+  "steps": "Actions",
+  "action": "",
+  "files": ""
+ },
+ "composite-index": {
+  "read": "Entries read",
+  "query": "Query"
+ },
+ "geohash": {
+  "x": "Your x",
+  "y": "Your y",
+  "depth": "Digits in a cell id",
+  "size": ""
+ },
+ "inverted-index": {
+  "d": "",
+  "term": "Word",
+  "docs": "Documents",
+  "query": "Search for"
+ },
+ "sql-vs-partitions": {
+  "roundTrips": "Round trips between machines",
+  "store": "Database"
+ },
+ "shard-keys": {
+  "shard": "Goes to shard",
+  "key": "Shard key",
+  "value": ""
+ },
+ "consistent-hashing": {
+  "moved": "Keys moved",
+  "movedByModulo": "Would move with hash % N",
+  "servers": "Servers",
+  "added": "Server to add",
+  "virtual": "Points per server",
+  "place": ""
+ },
+ "hot-keys": {
+  "like": "",
+  "total": "Total so far",
+  "likes": "Likes",
+  "splits": "Split the key into"
+ },
+ "scatter-gather": {
+  "ms": "Time (ms)",
+  "query": "Query"
+ },
+ "resharding": {
+  "steps": "Actions"
+ },
+ "queue-bursts": {
+  "arriving": "Arriving",
+  "depth": "Waiting",
+  "done": "Done",
+  "rejected": "Refused",
+  "arrivals": "Writes arriving per tick",
+  "perTick": "Database handles per tick",
+  "limit": "Queue limit"
+ },
+ "write-batching": {
+  "writes": "Database writes",
+  "likes": "Likes by post",
+  "windowSize": "Likes per window"
+ },
+ "cap": {
+  "split": "Link is down",
+  "mode": "Choose",
+  "steps": "Actions"
+ },
+ "quorum": {
+  "n": "Copies (N)",
+  "w": "Confirmations (W)",
+  "r": "Copies read (R)",
+  "newest": ""
+ },
+ "conditional-write": {
+  "seats": "Seats left",
+  "sold": "Tickets sold",
+  "approach": "Method"
+ },
+ "optimistic-locking": {
+  "attempts": "Attempts",
+  "stars": "Star ratings",
+  "round": ""
+ },
+ "pessimistic-locking": {
+  "tx": "Transaction",
+  "want": "Wants",
+  "owner": "Held by",
+  "order": "Lock order"
+ },
+ "isolation-levels": {
+  "snapshot": "",
+  "level": "Isolation level"
+ },
+ "write-skew": {
+  "approach": "Method"
+ },
+ "distributed-lock": {
+  "now": "Time (s)",
+  "token": "Latest token",
+  "steps": "Actions",
+  "ttl": "Lock lasts (s)"
+ },
+ "job-queue": {
+  "name": "Job",
+  "attempt": "Try",
+  "jobs": "Jobs: name and failures first",
+  "maxAttempts": "Tries allowed"
+ },
+ "idempotency": {
+  "charges": "Times charged",
+  "steps": "Actions"
+ },
+ "partitions": {
+  "event": "Event",
+  "p": "Partition",
+  "events": "Events",
+  "partitions": "Partitions",
+  "workers": "Workers"
+ },
+ "two-phase-commit": {
+  "scenario": "What happens"
+ },
+ "saga": {
+  "failsAt": "Step that fails"
+ },
+ "durable-execution": {
+  "run": "Run",
+  "name": "Step",
+  "steps": "Steps",
+  "crashBefore": "Crash before"
+ },
+ "backoff": {
+  "client": "",
+  "at": "Retries at (s)",
+  "strategy": "Method",
+  "clients": "Clients",
+  "capacity": "Server can take (per s)",
+  "attempt": ""
+ },
+ "circuit-breaker": {
+  "failures": "Failures in a row",
+  "openedAt": "",
+  "service": "Service on each call",
+  "threshold": "Open after (failures)",
+  "coolDown": "Wait before a test (calls)"
+ },
+ "fixed-window": {
+  "windowId": "Window",
+  "count": "Requests in this window",
+  "times": "Request times (s)",
+  "limit": "Limit per window",
+  "size": "Window (s)"
+ },
+ "sliding-window": {
+  "time": "Time (s)",
+  "used": "Used",
+  "method": "Method",
+  "times": "Request times (s)",
+  "limit": "Limit per window",
+  "size": "Window (s)"
+ },
+ "token-bucket": {
+  "time": "Time (s)",
+  "tokens": "Tokens",
+  "last": "",
+  "times": "Request times (s)",
+  "size": "Bucket holds (tokens)",
+  "perSecond": "Tokens added per second"
+ },
+ "failover": {
+  "tick": "Payment",
+  "served": "Served",
+  "failed": "Failed",
+  "setup": "Setup",
+  "failsAt": "Server dies at tick",
+  "ticks": "Ticks to run"
+ },
+ "presigned-upload": {
+  "attempt": "Upload"
+ },
+ "multipart-upload": {
+  "sent": "Parts sent",
+  "parts": "Parts",
+  "dropsAfter": "Drops after part"
+ },
+ "pagination": {
+  "page": "",
+  "method": "Method",
+  "newPosts": "New posts between pages"
+ },
+ "n-plus-one": {
+  "queries": "Queries",
+  "batching": "Batch the lookups",
+  "venueIds": "Venue of each event"
+ },
+ "xss-csrf": {
+  "attack": "Attack",
+  "storage": "Token is kept in"
+ },
+ "*": {
+  "operations": "Requests, in order",
+  "scores": "Payments",
+  "counts": "Rows per shard",
+  "map": "Map of the area",
+  "ring": "The ring",
+  "page": "Page being read",
+  "file": "File",
+  "arrivals": "Writes arriving",
+  "used": "Used in the last window",
+  "history": "Over time"
+ }
+}

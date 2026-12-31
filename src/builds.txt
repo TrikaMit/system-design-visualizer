@@ -1,0 +1,224 @@
+=== bitly
+nodes: user 0 1 Browser user | api 1.4 1 API | write 1.4 0 Write_servers | read 1.4 2 Read_servers | counter 2.9 0 Counter cache | db 2.9 1 Postgres db | cache 2.9 2 Redis cache | copy 4.2 1 Replica db | cdn 0 2 CDN_edge cache
+stage: Start with one server
+why: A short link needs two requests: one to create it, and one to open it.
+how: The API saves each pair in Postgres. Opening a link looks up the code, which is the primary key, and answers with a 302 redirect.
+flow: user>api:shorten, open; api>db:save, look up
+see: btree-index
+stage: Give every link its own number
+why: Cutting a hash down to six characters makes two links collide sooner or later, so every insert needs a check.
+how: A shared counter hands out numbers, and each number is written in base 62. A counter never repeats, so there is nothing to check.
+flow: api>counter:next number; api>db:save
+stage: Answer clicks from memory
+why: Nearly all the traffic is clicks, and every click reads the database.
+how: Keep popular links in Redis. A link never changes, so its cached copy cannot go stale.
+flow: user>api:open; api>cache:look here first
+see: cache-aside
+stage: Split reads from writes
+why: Clicks far outnumber new links, but one service has to grow for both.
+how: Run two services and size each one alone. A write server takes 1,000 numbers at a time, so the counter is rarely called.
+drop: api
+flow: user>write:shorten; user>read:open; write>counter:1,000 numbers; write>db:save; read>cache:look first; read>db:on a miss
+stage: Survive a dead server
+why: There is one database and one counter. If either dies, links stop working.
+how: Give both a replica that takes over by itself. If a block of numbers is lost, some codes are skipped, which does no harm.
+flow: db>copy:copy
+see: replication, failover
+stage: Answer from nearby
+why: Someone in Sydney still waits for a server on the other side of the world.
+how: Let the CDN edge answer popular links. The cost is that clicks must now be counted at the edge, because your servers no longer see them.
+flow: user>cdn:open; cdn>read:on a miss
+see: cdn
+
+=== dropbox
+nodes: laptop 0 0 Laptop user | api 1.6 0 File_API | disk 3.1 0 Server_disk db | db 3.1 0 Database db | s3 2 2 S3_storage db | cdn 0 2 CDN cache | phone 0 1 Phone user
+stage: One server for everything
+why: The simplest version: send the file to a server, and the server keeps it.
+how: It works for a demo. The disk fills up, and if the server dies, the files go with it.
+flow: laptop>api:whole file; api>disk:save
+stage: Separate the files from the facts
+why: Files are huge and rarely read. Facts about files are tiny and read all the time.
+how: Put the files in object storage such as S3. The database keeps only the name, the owner and where to find the file.
+drop: disk
+flow: laptop>api:whole file; api>s3:file; api>db:name, owner
+stage: Upload straight to storage
+why: Every byte still passes through your server, and a gateway may refuse anything over 10 MB.
+how: The API signs a link that allows one upload. The laptop then sends the file to storage itself.
+drop: api>s3
+flow: laptop>api:may I?; api>laptop:signed link; laptop>s3:file
+see: presigned-upload
+stage: Resume a broken upload
+why: 50 GB takes about 1.1 hours at 100 Mbps. One lost connection would start it all again.
+how: Send the file in parts of 5 to 10 MB. After a drop, ask which parts arrived and send only the rest.
+flow: laptop>s3:parts; s3>laptop:parts I have
+see: multipart-upload
+stage: Tell the other devices
+why: The phone does not know that anything changed.
+how: The server pushes "file changed" to it. The phone also asks every few minutes, in case a message was lost.
+flow: api>phone:file changed; phone>s3:download
+see: client-push
+stage: Download from nearby
+why: Every download crosses the world to the storage region.
+how: Serve files through a CDN, with signed links so that only the right people can open them.
+drop: phone>s3
+flow: phone>cdn:download; cdn>s3:on a miss
+see: cdn
+stage: Send only what changed
+why: Changing one word in a 5 GB file uploads all 5 GB again.
+how: Give each chunk a fingerprint made from its content. Upload only the chunks whose fingerprint is new. The simulation below shows why it matters where you cut.
+flow: laptop>api:fingerprints; laptop>s3:new chunks
+
+=== ticketmaster
+nodes: user 0 1 Buyers user | wait 0 0 Waiting_room queue | api 1.6 1 Booking_API | redis 3.1 0 Seat_holds cache | db 3.1 1 Postgres db | stripe 3.1 2 Stripe out | search 1.6 2 Search db | cache 1.6 0 Event_cache cache
+stage: Start with one table of seats
+why: Buyers need to see an event and book a seat.
+how: One API and one Postgres table. A seat is either available or sold.
+flow: user>api:view, book; api>db:read, update
+stage: Never sell a seat twice
+why: Two buyers can both read "available" before either one writes.
+how: Put the check inside the write: mark the seat as sold only if it is still available. The second buyer's update changes nothing, so they are told.
+flow: api>db:sell if free
+see: conditional-write
+stage: Hold the seat during payment
+why: Buyers type in their card details, only to learn that the seat has gone.
+how: Choosing a seat holds it in Redis for ten minutes. The hold clears itself if the buyer leaves. The database still makes the final check.
+flow: user>api:choose A1; api>redis:hold 10 min
+see: distributed-lock
+stage: Take the payment safely
+why: Stripe confirms later, and may send the same confirmation twice.
+how: Use the booking id as an idempotency key, and check the status before changing anything. If the hold ran out and the seat has gone, refund.
+flow: api>stripe:charge; stripe>api:paid; api>db:mark sold
+see: idempotency
+stage: Make browsing fast
+why: Reads outnumber bookings by about 100 to 1, and searching text by scanning every row is slow.
+how: Cache event pages. Keep a search index that is fed by every change in Postgres.
+flow: api>cache:event page; api>search:find; db>search:changes
+see: cache-aside, inverted-index
+stage: Survive the big sale
+why: Ten million people arrive for one event in the same minute.
+how: A waiting room lets them in at the speed that booking can handle. Server-sent events keep the seat map fresh for those inside.
+drop: user>api
+flow: user>wait:join; wait>api:let some in; api>user:seat map
+see: queue-bursts, client-push
+
+=== news-feed
+nodes: author 0 0 Authors user | posts 1.5 0 Post_API | db 3 0 Posts_and_follows db | queue 1.5 1 Queue queue | worker 3 1 Feed_workers | feeds 3 2 Ready_feeds cache | read 1.5 2 Feed_API | reader 0 2 Readers user | hot 0 1 Post_cache cache
+stage: Build the feed when it is opened
+why: Readers want the newest posts from the people they follow.
+how: Look up who they follow, fetch all those posts, and sort them. This is called fan-out on read.
+flow: author>posts:post; posts>db:save; reader>read:open; read>db:follows, posts
+stage: Prepare feeds in advance
+why: Someone who follows a thousand people needs a thousand lookups for each page view.
+how: When someone posts, copy the post's id into the feed of every follower. Opening a feed is then one lookup. This is fan-out on write.
+drop: read>db
+flow: posts>feeds:copy ids; read>feeds:one lookup
+stage: Copy in the background
+why: The author waits while thousands of feeds are updated.
+how: Save the post, put a small job on a queue, and answer at once. Workers do the copying. If a worker dies, the queue hands the job to another.
+drop: posts>feeds
+flow: posts>queue:job; queue>worker:take; worker>feeds:copy ids
+see: job-queue
+stage: Skip the biggest accounts
+why: One post by an account with millions of followers would mean millions of copies.
+how: Do not copy those posts. Fetch them when a feed is opened, and merge the two lists by time. Choose per author, not for the whole system.
+flow: read>feeds:ready part; read>db:big posts
+see: hot-keys
+stage: Serve one viral post
+why: Everyone opens the same post, so the one shard that holds it is overloaded.
+how: Keep a copy on every cache node, so that all of them share the reads.
+flow: reader>hot:open post; hot>posts:on a miss
+see: cache-aside, stampede
+stage: Page through the feed
+why: New posts keep arriving at the top, so "skip 20" shows some posts twice.
+how: Send a cursor that says where the reader stopped: the time and id of the last post seen.
+flow: reader>read:after this post; read>feeds:next 20
+see: pagination
+
+=== whatsapp
+nodes: ana 0 0 Ana user | s1 1.6 0 Server_1 | db 3.1 0 Inbox db | redis 1.6 1 Pub/Sub cache | s2 1.6 2 Server_2 | ben 0 2 Ben's_phone user | tablet 3.1 2 Ben's_tablet user | s3 0 1 S3_storage db
+stage: Keep a connection open
+why: The server must be able to speak first, so asking again and again is not enough.
+how: Each phone holds a WebSocket open to a chat server. Ana's message goes in through one socket and out through another.
+flow: ana>s1:hi Ben; s1>ben:hi Ben
+see: client-push
+stage: Save first, deliver second
+why: If Ben is offline, the message is gone.
+how: Write it to Ben's inbox before doing anything else. Delete it only when his phone confirms. After a break, the phone reads its inbox.
+flow: s1>db:1. save; s1>ben:2. deliver; ben>s1:3. got it
+stage: Find the right server
+why: One server holds 1 to 2 million connections, so there are many servers. Ben is probably on a different one.
+how: Each server subscribes to a channel for every user connected to it. Publish to the user, and pub/sub finds the server. It keeps nothing, which is why the inbox comes first.
+drop: s1>ben
+flow: s1>redis:to Ben; redis>s2:to Ben; s2>ben:hi Ben
+see: pubsub-routing, l4-l7
+stage: Notice a dead connection
+why: A phone in a tunnel looks connected, and messages sent to it disappear.
+how: Send a ping every 10 to 30 seconds, with the number of the latest message. No answer means the socket is dead. A higher number means that something was missed.
+flow: s2>ben:ping, latest 42; ben>s2:pong
+see: ws-heartbeat
+stage: Support several devices
+why: If one inbox serves both devices, a confirmation from the phone also clears the tablet's copy.
+how: Give each device its own inbox, and deliver to each one separately.
+flow: s2>ben:deliver; s2>tablet:deliver; s2>db:read both
+stage: Send photos
+why: Large files would block the chat connections.
+how: Upload the photo straight to storage with a signed link. Send only the link as the message.
+flow: ana>s3:photo; s3>ben:photo
+see: presigned-upload
+
+=== leetcode
+nodes: user 0 1 Browser user | api 1.5 1 API | db 3 1 Database db | queue 1.5 2 Queue queue | box 3 2 Sandboxes | redis 1.5 0 Leaderboard cache
+stage: Show the problems
+why: People need to browse the problems and read them.
+how: One API and one database. Problems rarely change, so this part is easy.
+flow: user>api:open; api>db:read
+stage: Run code in a sandbox
+why: Submitted code can loop forever, use all the memory, or try to read your secrets.
+how: Run it in a locked-down container with no network, limited memory and a time limit. Never run it inside the API server.
+flow: user>api:submit; api>box:run
+stage: Put submissions on a queue
+why: In a contest, 10,000 submissions arrive together. That is about 100,000 seconds of CPU.
+how: The API adds a job and answers at once. Add workers for the contest. If one dies, its job goes to another.
+drop: api>box
+flow: user>api:submit; api>queue:job; queue>box:take; box>db:result
+see: job-queue, queue-bursts
+stage: Get the result back
+why: The browser got an answer before the code had finished running.
+how: It asks for the result every second. A few seconds of delay is fine here, so this is simpler than keeping connections open.
+flow: user>api:done yet?; api>db:look up
+see: client-push
+stage: Keep a live leaderboard
+why: 100,000 people refresh a ranking that needs a heavy query every time.
+how: A Redis sorted set stays in order after every accepted answer. The top 10 is one quick read.
+flow: box>redis:new score; api>redis:top 10
+
+=== rate-limiter
+nodes: user 0 1 Clients user | a 1.4 0 Gateway_A | b 1.4 2 Gateway_B | redis 2.7 1 Redis cache | redis2 4 1 More_shards cache | app 4 0 Services | conf 2.7 2 Rules db
+stage: Count in each gateway
+why: One client can use up the capacity that everyone shares.
+how: Each gateway counts requests in its own memory. With ten gateways, a client can get up to ten times the limit.
+flow: user>a:request; user>b:request; a>app:allowed
+see: fixed-window, token-bucket
+stage: Share one count
+why: The gateways cannot see each other's numbers.
+how: Keep a token bucket for each client in Redis. Now it does not matter which gateway a request arrives at.
+flow: a>redis:tokens left?; b>redis:tokens left?
+stage: Close the race
+why: Two gateways can both read "1 token left", and both allow a request.
+how: Send the whole decision to Redis as one script. Redis runs one script at a time, so nothing can slip in between the read and the write.
+flow: a>redis:run script; b>redis:run script
+see: conditional-write
+stage: Reach a million per second
+why: One Redis server manages about 100,000 checks per second.
+how: Split the buckets over about ten shards by client id. A client always lands on the same shard, so its count stays exact.
+flow: a>redis:clients A–F; b>redis2:clients G–Z
+see: consistent-hashing, shard-keys
+stage: Decide what happens when Redis is down
+why: Redis is now part of every request. Without a plan, its failure is your failure.
+how: A circuit breaker stops the calls, and each gateway falls back to a small local limit. It is not exact, but the API stays up and has some protection.
+flow: a!redis:no answer; b!redis:no answer; a>app:local limit
+see: circuit-breaker
+stage: Change the rules live
+why: During an attack, you cannot wait for a deploy to change a limit.
+how: Keep the rules in a store. Gateways fetch them every few seconds, or get each change pushed to them.
+flow: conf>b:new rules; conf>a:new rules
