@@ -1,0 +1,467 @@
+=== backoff | Reliability | Retries: backoff and jitter
+naive: Retry at once, or every second. All the clients that failed together come back together, and knock the server over again.
+idea: Wait longer after each failure: 1, 2, 4, 8 seconds. That gives the server room to recover. But clients that failed at the same moment still retry at the same moment. Jitter adds a random part to each wait, which spreads them out.
+use: Failures that pass by themselves: timeouts, 503, 429 | Every network call that is safe to repeat
+gain: The server can recover | Load after an outage is spread out instead of arriving in waves.
+cost: Some users wait longer | The later tries can be many seconds apart.
+nums: Double the wait each time, up to a maximum | Stop after a few tries
+trap: Only retry what is safe to repeat. A payment needs an idempotency key first. And do not retry a 400: it will fail again.
+say: "Exponential backoff with full jitter, capped at a few tries, and only for idempotent calls."
+also: circuit-breaker, idempotency, queue-bursts, stampede
+vars: client attempt at
+parts: load Requests per second
+helpers: hash
+pick: strategy=fixed,exponential,exponential + jitter
+in: strategy="fixed"; clients=8; capacity=5 => 8
+in: strategy="exponential"; clients=8; capacity=5 => 8
+in: strategy="exponential + jitter"; clients=8; capacity=5 => 5
+labels: Every second | 1, 2, 4 seconds | With jitter
+check: int(clients,1,12)&&int(capacity,1,12) || 'Use 1 to 12 clients and a capacity of 1 to 12'
+view: lanes('retries',Array.from({length:clients},(_,c)=>['client '+(c+1),(T.at[c]||[]).map(a=>[a,null,'',c+1===client?'on':'cmp'])]),{lo:0,hi:8,ticks:8,unit:'seconds after the outage starts'}), load&&row('load',load,{bars:true,max:8,line:capacity,note:'dashed line: the most the server can take',c:(i,v)=>v>capacity?'bad':'ok',lab:i=>i+'s'})
+setup: T.at=[];
+call: retry(strategy, clients)
+code:
+function retry(strategy: string, clients: number): number {
+  const load = new Array<number>(8).fill(0); // retries arriving in each second   //@ ${clients} clients all fail at second 0. Each one retries three times.
+  for (let client = 1; client <= clients; client++) {
+    let at = 0;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      let wait = 1; // fixed
+      if (strategy !== 'fixed') wait = 2 ** (attempt - 1); // 1, 2, 4
+      if (strategy.includes('jitter')) {
+        const random = hash(client + '#' + attempt) % 100 / 100; // stands in for Math.random()
+        wait = wait * 2 * random; // same average, spread out
+      }
+      at = Math.min(7.9, at + wait);
+      load[Math.floor(at)]++;   //! (T.at[client-1]=T.at[client-1]||[]).push(at);
+    }   //@ Client ${client} retries at ${T.at[client-1].map(a=>+a.toFixed(1)).join(', ')} s.
+  }
+  return Math.max(...load);   //< The worst second has ${Math.max(...load)} retries. ${strategy.includes('jitter')?'Spread out, so the server gets a chance to recover.':'Everyone arrives together, so the server is hit by the same wave again.'}
+}
+=== circuit-breaker | Reliability | Circuit breaker
+naive: Keep calling a service that is down. Every request waits for the full timeout, your own threads fill up, and you go down too.
+idea: Count failures. After too many in a row the breaker opens, and calls fail at once without being sent. After a short wait it lets one test call through. If that works, the breaker closes and traffic returns. If not, it opens again.
+use: Calls to anything that can be slow or down: payment provider, database, another service
+gain: Fail fast | Callers get an answer at once, and the broken service gets some rest.
+cost: You need a fallback | Decide what to show while it is open: cached data, a default, or an honest error.
+nums: Common settings: open after 3 to 5 failures, test after 15 to 30 s
+trap: The names are the reverse of what people expect. Closed means that calls go through. Open means that they are blocked, as with an electrical circuit.
+say: "A breaker around the payment provider, so that its outage does not use up all our request threads."
+also: backoff, failover, rate-limiter
+map: closed 0 0.5 Closed | open 1.5 0 Open | half 1.5 1 Half-open
+links: closed>open open>half half>open half>closed
+vars: failures openedAt
+parts: results Result of each call
+in: service=["up","down","down","down","down","down","up","up"]; threshold=3; coolDown=2 => ["ok","failed","failed","failed","blocked","failed","blocked","ok"]
+in: service=["up","down","down","down","down","up","up"]; threshold=3; coolDown=2 => ["ok","failed","failed","failed","blocked","ok","ok"]
+labels: First test fails | First test works
+check: service.length<=12&&service.every(s=>s==='up'||s==='down')&&int(threshold,1,5)&&int(coolDown,1,5) || 'Use up to 12 of "up" and "down", with threshold and coolDown from 1 to 5'
+view: arch(T,{name:'State',gx:190,c:id=>(state==='half-open'?'half':state)===id?(id==='open'?'bad':id==='half'?'on':'ok'):'',s:id=>({closed:'calls go through',open:'calls are blocked',half:'one test call'})[id]}), items('service is really',service,{c:(v,i)=>i===T.i?'on':i<T.i?'dim':''}), results&&items('results',results,{c:v=>v==='ok'?'ok':v==='blocked'?'dim':'bad'})
+call: callAll(service, threshold, coolDown)
+code:
+function callAll(service: string[], threshold: number, coolDown: number): string[] {
+  let state: 'closed' | 'open' | 'half-open' = 'closed';
+  let failures = 0, openedAt = 0;
+  const results: string[] = [];
+  service.forEach((health, now) => {   //! T.i=now;
+    if (state === 'open') {
+      if (now - openedAt < coolDown) {
+        results.push('blocked');   //@ Open: fail at once, without calling the service. The caller shows a fallback.
+        return;
+      }
+      state = 'half-open';   //@ [open>half:wait is over] The wait is over. Let one test call through.
+    }
+    if (health === 'up') {   //! const was=state;
+      results.push('ok');
+      failures = 0;
+      state = 'closed';   //@ ${was==='half-open'?'[half>closed:test worked] The test call worked. Close the breaker, and traffic flows again.':'The call works. Nothing to do.'}
+      return;
+    }
+    results.push('failed');
+    failures++;   //@ The call fails${state==='half-open'?', and it was the test call':''}. Failures in a row: ${failures}.
+    if (state === 'half-open' || failures >= threshold) {   //! const from=state==='half-open'?'half':'closed';
+      state = 'open';
+      openedAt = now;   //@ [${from}>open:${from==='half'?'test failed':failures+' failures'}] ${from==='half'?'Still broken, so open again.':'That is '+failures+' in a row. Open the breaker.'}
+    }
+  });
+  return results;   //< Calls that failed at once instead of waiting for a timeout: ${results.filter(r=>r==='blocked').length}.
+}
+=== fixed-window | Reliability | Rate limiting: fixed window
+naive: Have no limit. One script can use up the capacity that everyone shares.
+idea: Cut time into windows, such as one per minute, and count requests in each. Over the limit, answer 429. The next window starts again from zero. That reset is also the weakness: a burst at the end of one window and another at the start of the next both get through.
+use: Simple limits where a brief double burst is harmless | A first version
+gain: Tiny and simple | One counter per client, which expires by itself.
+cost: Double bursts at the edge | Up to twice the limit can pass in a moment.
+nums: Memory per client: 1 counter | Answer 429 with a Retry-After header
+trap: "100 per minute" does not stop 200 requests within two seconds, if they fall on either side of the minute.
+say: "Fixed window is the simplest, but it allows twice the limit around the boundary, so I would pick token bucket."
+also: sliding-window, token-bucket, rate-limiter
+vars: windowId count
+parts: counts Counter per window; answers Answers
+in: times=[57,58,59,60,61,62,63]; limit=3; size=60 => [200,200,200,200,200,200,429]
+in: times=[5,10,15,20,70]; limit=3; size=60 => [200,200,200,429,200]
+labels: Burst across the edge | Limit inside one window
+check: times.length<=14&&times.every((t,i)=>int(t,0,300)&&(!i||t>=times[i-1]))&&int(limit,1,20)&&int(size,5,120) || 'Use up to 14 rising times from 0 to 300 s'
+view: lanes('requests',[['allowed',T.r.filter(x=>x[1]===200).map(x=>[x[0],null,'','ok'])],['refused',T.r.filter(x=>x[1]===429).map(x=>[x[0],null,'','bad'])],['windows',Array.from({length:Math.ceil((times[times.length-1]+1)/size)},(_,i)=>[i*size,(i+1)*size,'window '+i,i===windowId?'win':'dim'])]],{lo:Math.max(0,times[0]-8),hi:Math.min(Math.ceil((times[times.length-1]+1)/size)*size,times[times.length-1]+8),unit:'seconds'}), counts&&kv('counts',counts,{hot:'window '+windowId,t:v=>v+' of '+limit}), answers&&items('answers',answers,{c:v=>v===200?'ok':'bad'})
+setup: T.r=[];
+call: check(times, limit, size)
+code:
+function check(times: number[], limit: number, size: number): number[] {
+  const counts: Record<string, number> = {};
+  const answers: number[] = [];
+  for (const time of times) {
+    const windowId = Math.floor(time / size);
+    const key = 'window ' + windowId;
+    const count = (counts[key] ?? 0) + 1;
+    if (count > limit) {
+      answers.push(429);   //! T.r.push([time,429]);   //@ Second ${time}: window ${windowId} already has ${limit}. Refuse with 429 Too Many Requests.
+    } else {
+      counts[key] = count;
+      answers.push(200);   //! T.r.push([time,200]);   //@ Second ${time} is in window ${windowId}. That makes ${count} of ${limit}, so allow it.
+    }
+  }
+  return answers;   //< ${answers.filter(a=>a===200).length} of ${times.length} allowed.
+}
+=== sliding-window | Reliability | Rate limiting: sliding window
+naive: Use fixed windows and accept double bursts at the edges.
+idea: Always look back one full window from now. The exact way keeps the time of every request and counts those that are still inside. The cheap way keeps only two counters, this window and the last one. It assumes that last window's requests were spread evenly, and counts the part that still overlaps.
+use: Log: low limits where every request counts | Counter: large scale, where close enough is fine
+gain: No edge bursts | The limit holds for any stretch of time, not just for whole minutes.
+cost: Memory, or accuracy | The log stores every request. The counter can be slightly off.
+nums: Log memory: one entry per request | Counter memory: two numbers per client
+trap: The counter version is an estimate. If all of last window's requests came at its very end, it lets a few too many through.
+say: "Sliding window counter if I want smooth limits at scale: two numbers per user in Redis."
+also: fixed-window, token-bucket, rate-limiter
+vars: time used
+parts: log Request times kept; counts Counters; answers Answers
+pick: method=log,counter
+in: method="log"; times=[57,58,59,60,61,118]; limit=3; size=60 => [200,200,200,429,429,200]
+in: method="counter"; times=[57,58,59,60,61,118]; limit=3; size=60 => [200,200,200,429,200,200]
+labels: Log: exact | Counter: estimate
+check: times.length<=14&&times.every((t,i)=>int(t,0,300)&&(!i||t>=times[i-1]))&&int(limit,1,20)&&int(size,5,120) || 'Use up to 14 rising times from 0 to 300 s'
+view: lanes('requests',[['allowed',T.r.filter(x=>x[1]===200).map(x=>[x[0],null,'','ok'])],['refused',T.r.filter(x=>x[1]===429).map(x=>[x[0],null,'','bad'])],['looking at',time===undefined?[]:[[Math.max(0,time-size),time,'last '+size+' s','win']]]],{lo:0,hi:Math.max(size*2,times[times.length-1]),now:time,unit:'seconds'}), method==='log'?log&&items('log',log):counts&&kv('counts',counts), row('used',[used||0],{bars:true,max:limit+1,line:limit,note:'dashed line: the limit',lab:()=>'in the last window',c:()=>used>=limit?'bad':'ok'}), answers&&items('answers',answers,{c:v=>v===200?'ok':'bad'})
+setup: T.r=[];
+call: check(method, times, limit, size)
+code:
+function check(method: string, times: number[], limit: number, size: number): number[] {
+  let log: number[] = [];                    // method "log"
+  const counts: Record<number, number> = {}; // method "counter"
+  const answers: number[] = [];
+  for (const time of times) {
+    const id = Math.floor(time / size);
+    let used: number;
+    if (method === 'log') {
+      log = log.filter(t => t > time - size); // forget what is too old
+      used = log.length;   //@ Second ${time}: drop every time up to ${time-size}. Left in the last ${size} s: ${used}.
+    } else {
+      const into = (time % size) / size; // how far into this window
+      used = (counts[id - 1] ?? 0) * (1 - into) + (counts[id] ?? 0);   //@ Second ${time} is ${Math.round(into*100)}% into its window. Estimate: ${counts[id-1]||0} × ${Math.round((1-into)*100)}% from the last window + ${counts[id]||0} from this one = ${+used.toFixed(2)}.
+    }
+    if (used >= limit) {
+      answers.push(429);   //! T.r.push([time,429]);   //@ ${+used.toFixed(2)} is at the limit of ${limit}. Refuse with 429.
+      continue;
+    }
+    log.push(time);
+    counts[id] = (counts[id] ?? 0) + 1;
+    answers.push(200);   //! T.r.push([time,200]);   //@ ${+used.toFixed(2)} is under the limit of ${limit}. Allow it${method==='log'?' and remember the time.':' and add one to this window.'}
+  }
+  return answers;   //< ${method==='log'?'The burst just after second 60 was stopped.':'The request at second 61 got through because the estimate had dropped just below the limit. The exact log would refuse it.'}
+}
+=== token-bucket | Reliability | Rate limiting: token bucket
+naive: Allow exactly one request per second. A page that loads six things at once then breaks for a normal user.
+idea: Every user has a bucket of tokens. Each request takes one. Tokens drip back in at a steady rate, up to the size of the bucket. A full bucket allows a short burst, and the drip rate sets the long-term speed. You do not need a timer: work out the refill from the time since the last request.
+use: Public APIs, where short bursts are normal | You want one simple rule for bursts and for the long run
+gain: Bursts allowed, average capped | Two numbers per user, and very little work per request.
+cost: Two settings to choose | Bucket size and refill rate both need tuning.
+nums: Bucket size = biggest burst | Refill rate = long-term limit | Used by Stripe and by AWS API Gateway
+trap: Reading the bucket and writing it back are two steps. Two gateways can both take the last token, so run the whole check as one Lua script in Redis.
+say: "Token bucket in Redis, 100 tokens, refilled at 10 per second, checked by a Lua script so that it is atomic."
+also: fixed-window, sliding-window, rate-limiter, queue-bursts
+vars: time tokens last
+parts: answers Answers
+in: times=[0,0,0,0,2,2,10]; size=3; perSecond=0.5 => [200,200,200,429,200,429,200]
+in: times=[0,1,2,3,4,5]; size=2; perSecond=1 => [200,200,200,200,200,200]
+labels: A burst, then a wait | Steady use
+check: times.length<=14&&times.every((t,i)=>int(t,0,300)&&(!i||t>=times[i-1]))&&int(size,1,12)&&perSecond>0&&perSecond<=10 || 'Use up to 14 rising times, a size of 1 to 12 and a refill of up to 10 per second'
+view: panel('bucket','<div class="pips">'+Array.from({length:size},(_,i)=>'<i class="'+(tokens===undefined||i<Math.floor(tokens)?'full':'')+'"></i>').join('')+'</div>',(tokens===undefined?size:+tokens.toFixed(2))+' of '+size+' tokens'), lanes('requests',[['allowed',T.r.filter(x=>x[1]===200).map(x=>[x[0]+x[2]*.12,null,'','ok'])],['refused',T.r.filter(x=>x[1]===429).map(x=>[x[0]+x[2]*.12,null,'','bad'])]],{lo:0,hi:Math.max(4,times[times.length-1]+1),now:time,unit:'seconds'}), answers&&items('answers',answers,{c:v=>v===200?'ok':'bad'})
+setup: T.r=[];const put=(t,a)=>T.r.push([t,a,T.r.filter(x=>x[0]===t).length]);
+call: check(times, size, perSecond)
+code:
+function check(times: number[], size: number, perSecond: number): number[] {
+  let tokens = size; // start full
+  let last = 0;      // time of the last request
+  const answers: number[] = [];
+  for (const time of times) {
+    const gained = (time - last) * perSecond;
+    tokens = Math.min(size, tokens + gained);
+    last = time;   //@ Second ${time}: ${gained?'add '+gained+' token(s) for the time that passed'+(tokens===size?', up to a full bucket':'')+'.':'no time has passed, so no refill.'} The bucket holds ${+tokens.toFixed(2)}.
+    if (tokens >= 1) {
+      tokens -= 1;
+      answers.push(200);   //! put(time,200);   //@ Take one token and allow the request. ${+tokens.toFixed(2)} left.
+    } else {
+      answers.push(429);   //! put(time,429);   //@ Less than one token is left, so refuse with 429. The next one arrives in ${+((1-tokens)/perSecond).toFixed(1)} s.
+    }
+  }
+  return answers;   //< ${answers.filter(a=>a===200).length} of ${times.length} allowed.
+}
+=== failover | Reliability | Reliability, availability and fault tolerance
+naive: Use the three words as if they meant the same.
+idea: Fault tolerance is about the machine: does the system keep running when a part breaks? Reliability is about the user: did my request do what it should? Availability is the share of time that the system answers. A system can fail over by itself and still lose payments, and a single server can run for two years without an error.
+use: Answering "what happens when this box dies?" | Choosing what to measure and promise
+gain: A spare hides failures | Users notice a short gap instead of an outage.
+cost: The switch is not free | Finding the failure takes time, and work in progress can be lost.
+nums: 99.9% = about 8.8 hours down per year | 99.99% = about 53 minutes per year
+trap: "We have a replica" makes the system fault tolerant. It is reliable only if the requests caught in the switch are retried safely.
+say: "The replica takes over in seconds. Clients retry with an idempotency key, so the payments caught in the switch are not lost."
+also: replication, vip-failover, idempotency, circuit-breaker
+map: users 0 0.5 Payments user | main 1.5 0 Main db | spare 1.5 1 Replica db
+links: users>main main>spare
+vars: tick served failed
+parts: results Result of each payment
+pick: setup=one server,with replica,replica and retries
+in: setup="one server"; failsAt=99; ticks=8 => [8,0,"never failed over"]
+in: setup="one server"; failsAt=4; ticks=8 => [3,5,"never failed over"]
+in: setup="with replica"; failsAt=4; ticks=8 => [6,2,"failed over"]
+in: setup="replica and retries"; failsAt=4; ticks=8 => [8,0,"failed over"]
+labels: Reliable, not fault tolerant | One server, and it dies | Fault tolerant, not reliable | Both
+check: int(failsAt,1,99)&&int(ticks,1,12) || 'Use failsAt 1 to 99 and 1 to 12 ticks'
+view: arch(T,{gx:165,s:id=>id==='spare'&&setup==='one server'?'not there':id==='spare'&&T.sw?'now in charge':''}), results&&items('results',results,{c:v=>v==='paid'||v==='paid late'?'ok':v==='lost'?'bad':'cmp'}), kv('scores',{'users served':(served||0)+' of '+(tick||0)})
+setup: if(setup==='one server'){T.links=['users>main'];}
+call: run(setup, failsAt, ticks)
+code:
+function run(setup: string, failsAt: number, ticks: number): [number, number, string] {
+  const hasReplica = setup !== 'one server';
+  const retries = setup === 'replica and retries';
+  const results: string[] = [];
+  let served = 0, failed = 0;
+  let waiting: number[] = []; // payments to retry
+  for (let tick = 1; tick <= ticks; tick++) {
+    const mainAlive = tick < failsAt;   //! if(!mainAlive)T.down=['main'];
+    const spareReady = hasReplica && tick >= failsAt + 2; // 2 ticks to notice and switch   //! if(spareReady)T.sw=1;
+    if (mainAlive || spareReady) {   //! const to=mainAlive?'main':'spare';
+      results.push('paid');
+      served++;   //@ [users>${to}:payment ${tick}] Payment ${tick} succeeds${to==='spare'?' on the replica, which has taken over by itself':''}.
+      for (const old of waiting) {
+        results[old] = 'paid late';
+        served++;   //@ [users>${to}:retry ${old+1}] Payment ${old+1} is sent again with the same idempotency key. It succeeds, once.
+      }
+      waiting = [];
+    } else if (retries) {
+      waiting.push(results.length);
+      results.push('waiting');   //@ [users!main:payment ${tick}] The main server is down. The client keeps payment ${tick} and will send it again.
+    } else {
+      failed++;
+      results.push('lost');   //@ [users!main:payment ${tick}] Payment ${tick} fails. ${hasReplica?'The replica exists, but nobody has switched to it yet.':'There is nothing else to send it to.'}
+    }
+  }
+  const failover = hasReplica && failsAt + 2 <= ticks ? 'failed over' : 'never failed over';
+  return [served, failed, failover];   //< ${setup==='one server'?(failed?'No spare, so it stays down: neither fault tolerant nor reliable.':'A perfect record, so users call it reliable. But nothing would catch it if it failed, so it is not fault tolerant.'):retries?'It survived the failure, and every user got what they asked for.':'It kept running, so it is fault tolerant. '+failed+' user(s) still lost a payment, so it is not fully reliable.'}
+}
+=== presigned-upload | APIs, files and security | Direct uploads with a presigned URL
+naive: Send the file through your server. Every byte is carried twice, and your servers spend their time passing data along.
+idea: Your server checks the user, then signs a short-lived permission: this file name, up to this size, until this time. The browser uploads straight to storage with that link. Storage recalculates the signature with the shared secret. If anything was changed, the signature does not match.
+use: Files above roughly 10 MB | Photos, video and documents from users
+gain: No file bytes on your servers | They handle small requests only.
+cost: Two systems to keep in step | The database says "pending" until storage reports the upload.
+nums: Links usually last 15 minutes to 1 hour | Creating the link needs no call to storage: it is only a signature
+trap: Do not trust the client to say "upload finished". It can crash or lie. Use the storage event, and check stuck "pending" rows with a scheduled job.
+say: "The API returns a presigned URL. S3 sends an event when the file arrives, and that event marks the row as uploaded."
+also: multipart-upload, cdn, dropbox
+actors: client Browser | api API | db Database | s3 Storage
+helpers: hash
+parts: record File row; url Presigned link
+pick: attempt=normal,too late,changed name,too big
+in: attempt="normal" => "uploaded"
+in: attempt="too late" => "pending"
+in: attempt="changed name" => "pending"
+in: attempt="too big" => "pending"
+labels: Normal upload | Link has expired | Name was changed | File is too big
+view: seq(T,{n:9}), url&&kv('url',{key:url.key,'max MB':url.maxMb,expires:url.expires+' min',signature:url.signature}), record&&kv('record',record,{c:(k,v)=>v==='uploaded'?'ok':v==='pending'?'cmp':''})
+call: upload(attempt)
+code:
+const SECRET = 'known to the API and to storage only';
+const sign = (key: string, maxMb: number, expires: number) =>
+  hash([key, maxMb, expires, SECRET].join('|')); // really HMAC-SHA256
+
+function upload(attempt: string): string {
+  // 1. The API checks the user and signs a link
+  const record = { key: 'u7/cat.mp4', status: 'pending' };   //@ [client>api:may I upload cat.mp4?; api>db:insert, pending] The API checks who is asking and saves a row with status "pending". It chooses the file name itself.
+  const url = { key: record.key, maxMb: 50, expires: 15, signature: sign(record.key, 50, 15) };   //@ [api>client:presigned link] The API signs the name, size limit and expiry with its secret. It did not have to contact storage.
+
+  // 2. The browser uploads straight to storage
+  let minute = 1, sizeMb = 40;
+  if (attempt === 'too late') minute = 20;
+  if (attempt === 'too big') sizeMb = 900;
+  if (attempt === 'changed name') url.key = 'u1/admin.mp4';   //@ [client>s3:PUT ${url.key}, ${sizeMb} MB] At minute ${minute} the browser sends the file straight to storage.
+
+  // 3. Storage checks the link
+  const genuine = sign(url.key, url.maxMb, url.expires) === url.signature;
+  if (!genuine || minute > url.expires || sizeMb > url.maxMb) {
+    return record.status;   //< [s3>client:403] ${!genuine?'The recalculated signature does not match, so something in the link was changed.':minute>url.expires?'The signature is genuine, but the link ran out at minute '+url.expires+'.':'The signature is genuine, but it allows '+url.maxMb+' MB at most.'} Refused. The row stays "pending".
+  }
+  record.status = 'uploaded';   //@ [s3>client:200; s3>api:event: file arrived; api>db:uploaded] The link checks out. Storage saves the file and tells the API, which updates the row.
+  return record.status;
+}
+=== multipart-upload | APIs, files and security | Resumable uploads in parts
+naive: Send a 5 GB file in one request. A dropped connection at 99% means starting again from zero.
+idea: Cut the file into parts and upload each one separately. Storage remembers which parts it has under an upload id. After a dropped connection, ask which parts arrived and send only the rest. When all are there, storage joins them into one file.
+use: Files above roughly 100 MB, or slow mobile connections | You want a progress bar
+gain: Resume, not restart | Parts can also go up in parallel, which is faster.
+cost: More steps to manage | Upload ids, part numbers, a finish call, and cleaning up what was abandoned.
+nums: S3 parts are 5 MB to 5 GB, and the last one may be smaller | 5 GB at 100 Mbps takes about 7 minutes
+trap: Abandoned uploads keep their parts, and you keep paying for them. Set a rule that deletes unfinished uploads after a day or two.
+say: "Multipart upload with a presigned URL per part. To resume, the client lists the parts that S3 already has."
+also: presigned-upload, dropbox, idempotency
+map: client 0 0 Browser user | s3 2 0 Storage db
+links: client>s3
+vars: sent
+parts: stored Parts in storage
+in: parts=6; dropsAfter=4 => [6,10]
+in: parts=6; dropsAfter=99 => [6,6]
+labels: Connection drops | No problems
+check: int(parts,1,12)&&int(dropsAfter,1,99) || 'Use 1 to 12 parts'
+view: arch(T,{gx:130,s:id=>id==='s3'&&T.id?'upload '+T.id:''}), row('file',Array.from({length:parts},(_,i)=>i+1),{lab:false,c:i=>T.done?'ok':stored&&stored.has(i+1)?'ok':T.lost===i+1?'bad':'',note:'green parts are in storage'}), row('parts sent',[sent||0,T.again||0],{bars:true,max:parts*2,lab:i=>['resume','start again'][i],c:i=>i?'bad':'ok'})
+call: upload(parts, dropsAfter)
+code:
+function upload(parts: number, dropsAfter: number): [number, number] {
+  const uploadId = 'mp-81';   //! T.id=uploadId;   //@ [client>s3:start; s3>client:${uploadId}] Start a multipart upload. Storage returns an id that links the parts together.
+  const stored = new Set<number>(); // what storage has
+  let sent = 0;
+  for (let part = 1; part <= parts; part++) {
+    if (sent === dropsAfter) break;
+    stored.add(part);
+    sent++;   //! T.again=sent;   //@ [client>s3:part ${part}; s3>client:ETag] Part ${part} is stored. Storage returns an ETag, which is like a receipt.
+  }
+  if (stored.size < parts) {   //! T.lost=stored.size+1;   //@ [client!s3:part ${T.lost}] The connection drops. ${stored.size} parts are safe in storage.
+    const missing = Array.from({ length: parts }, (_, i) => i + 1).filter(p => !stored.has(p));   //! T.lost=0;   //@ [client>s3:list parts; s3>client:1 to ${stored.size}] Back online. Ask which parts of ${uploadId} arrived. Missing: ${missing.join(', ')}.
+    for (const part of missing) {
+      stored.add(part);
+      sent++;   //@ [client>s3:part ${part}; s3>client:ETag] Send part ${part}, which was missing.
+    }
+  }
+  const restartCost = dropsAfter < parts ? dropsAfter + parts : parts;   //! T.again=restartCost;T.done=1;   //@ [client>s3:complete, all ETags] All parts are there. Storage joins them into one file.
+  return [sent, restartCost];   //< Sent ${sent} parts. Starting again from zero would have sent ${restartCost}.
+}
+=== pagination | APIs, files and security | Offset and cursor pagination
+naive: Return the whole list. It works until the list has a million rows.
+idea: Offset says "skip 3, give me 3". If a new post arrives at the top between two pages, everything moves down by one and you see a post twice. A cursor says "give me 3 that come after this one", which does not depend on how many rows are above it.
+use: Offset: small or rarely changing lists, or when people jump to page 5 | Cursor: feeds and anything that grows while being read
+gain: Cursor: stable and fast | No repeats, and the index jumps straight to the right place.
+cost: Cursor: no page numbers | You can only go to the next page, not to page 40.
+nums: OFFSET 100000 still reads and throws away 100,000 rows
+trap: A timestamp alone is not a safe cursor. Two posts can share the same time, so use (time, id) together.
+say: "Cursor pagination on (created_at, id), because new posts keep arriving while people scroll."
+also: composite-index, n-plus-one, news-feed
+vars: page
+parts: posts Posts, newest first; seen What the reader sees
+pick: method=offset,cursor
+in: method="offset"; newPosts=1 => [6,5,4,4,3,2]
+in: method="cursor"; newPosts=1 => [6,5,4,3,2,1]
+in: method="offset"; newPosts=0 => [6,5,4,3,2,1]
+labels: Offset, with a new post | Cursor, with a new post | Offset, quiet list
+check: int(newPosts,0,4) || 'Use 0 to 4 new posts'
+view: posts&&items('posts',posts,{c:v=>T.cur&&T.cur.includes(v)?'on':seen&&seen.includes(v)?'dim':v>6?'cmp':'',t:v=>'post '+v}), seen&&items('seen',seen,{t:v=>'post '+v,c:(v,i)=>seen.indexOf(v)<i?'bad':'ok'}), T.q&&kv('request',{GET:T.q})
+call: scroll(method, newPosts)
+code:
+function scroll(method: string, newPosts: number): number[] {
+  const posts = [6, 5, 4, 3, 2, 1]; // newest first
+  const seen: number[] = [];
+  const size = 3;
+  for (let page = 0; page < 2; page++) {
+    let rows: number[];
+    if (method === 'offset') {
+      // ORDER BY id DESC LIMIT 3 OFFSET page * 3
+      rows = posts.slice(page * size, page * size + size);   //! T.cur=rows;T.q='/feed?limit=3&offset='+page*size;   //@ Page ${page+1}: skip ${page*size} rows, then take 3. That gives ${rows.join(', ')}.
+    } else {
+      // WHERE id < cursor ORDER BY id DESC LIMIT 3
+      const cursor = seen.length ? seen[seen.length - 1] : Infinity;
+      rows = posts.filter(id => id < cursor).slice(0, size);   //! T.cur=rows;T.q='/feed?limit=3'+(seen.length?'&cursor='+cursor:'');   //@ Page ${page+1}: ${seen.length?'take 3 posts older than post '+cursor:'take the 3 newest'}. That gives ${rows.join(', ')}.
+    }
+    seen.push(...rows);
+    if (page === 0) {
+      for (let i = 1; i <= newPosts; i++) posts.unshift(6 + i);   //! T.cur=[];   //@ ${newPosts?newPosts+' new post(s) arrive at the top while the reader is still on page 1. Everything moves down.':'Nothing new arrives.'}
+    }
+  }
+  return seen;   //! T.cur=[];   //< ${new Set(seen).size<seen.length?'The reader saw '+(seen.length-new Set(seen).size)+' post(s) twice.':'Every post was seen once.'}
+}
+=== n-plus-one | APIs, files and security | The N + 1 query problem
+naive: Load the list, then load the details of each item inside a loop. Ten items make eleven queries.
+idea: Collect the ids first, then ask for all of them in one query. A dataloader does this for you: it waits until every item has said what it needs, removes repeats, and sends one query for the lot.
+use: GraphQL resolvers | Any ORM code that touches a related object inside a loop
+gain: 2 queries, not N + 1 | However long the list is.
+cost: A little machinery | Requests have to be collected before any of them is sent.
+nums: 100 events with venues: 101 queries against 2
+trap: It hides well. With 5 test rows nobody notices, and with 500 real rows the page takes seconds.
+say: "GraphQL lets clients pick their fields, but I would add dataloaders to avoid N + 1 queries."
+also: pagination, cache-aside, stampede
+map: api 0 0 API | db 1.8 0 Database db
+links: api>db
+vars: queries
+parts: waiting Ids collected; result Result
+pick: batching=true,false
+in: batching=false; venueIds=[7,8,7,9] => 5
+in: batching=true; venueIds=[7,8,7,9] => 2
+labels: One query per event | Batched
+check: venueIds.length>=1&&venueIds.length<=8&&venueIds.every(v=>int(v,1,99)) || 'Use 1 to 8 venue ids from 1 to 99'
+view: arch(T,{gx:150,s:id=>id==='db'?(queries||0)+' queries':''}), waiting&&items('waiting',waiting), result&&tbl('result',['event','venue'],venueIds.map((v,i)=>({event:'event '+(i+1),venue:result[i]||'?'})),{c:(r,i)=>i===T.i?'on':result[i]?'ok':''})
+call: loadEvents(batching, venueIds)
+code:
+function loadEvents(batching: boolean, venueIds: number[]): number {
+  const result: string[] = [];
+  let queries = 1;   //@ [api>db:SELECT * FROM events; db>api:${venueIds.length} events] Query 1 loads the events. Each has only the id of its venue.
+  if (!batching) {
+    venueIds.forEach((id, i) => {
+      queries++;
+      result[i] = 'venue ' + id;   //! T.i=i;   //@ [api>db:venue ${id}; db>api:1 row] Query ${queries} loads the venue for event ${i+1}. ${venueIds.indexOf(id)<i?'It was already loaded once.':''}
+    });
+    return queries;   //! T.i=-1;   //< ${venueIds.length} events took ${queries} queries. Each one is a round trip.
+  }
+  const waiting = new Set<number>();
+  venueIds.forEach((id, i) => {
+    waiting.add(id);   //! T.i=i;   //@ Event ${i+1} needs venue ${id}. Do not ask yet, just note the id.
+  });
+  queries++;   //! T.i=-1;   //@ [api>db:venues IN (${[...waiting].join(', ')}); db>api:${waiting.size} rows] One query for all the different ids.
+  venueIds.forEach((id, i) => { result[i] = 'venue ' + id; });
+  return queries;   //< ${venueIds.length} events took ${queries} queries. It would still be 2 with a hundred events.
+}
+=== xss-csrf | APIs, files and security | XSS and CSRF: where to keep a login token
+naive: Put the token in localStorage because it is easy to reach. Any script that gets onto your page can reach it too.
+idea: The two attacks need different things. XSS runs a script inside your page, so it can take whatever scripts can read. CSRF makes the browser send a request from another site, so it works on whatever the browser attaches by itself. localStorage is readable but never sent by itself. A cookie is sent by itself, and HttpOnly hides it from scripts.
+use: Deciding where a web app keeps its session | Explaining the cookie settings HttpOnly, Secure and SameSite
+gain: HttpOnly + SameSite: both covered | Scripts cannot read it, and other sites cannot use it.
+cost: Cookies need care | Your API must allow credentials for your own sites, and sessions need a server or a signed token.
+nums: localStorage: open to XSS, not to CSRF | Plain cookie: open to both | HttpOnly + SameSite cookie: the usual choice
+trap: HttpOnly stops a script from stealing the token, but the script can still act as the user while the page is open. You must still escape user content and set a content security policy.
+say: "Session in an HttpOnly, Secure, SameSite cookie. localStorage would hand the token to any injected script."
+also: presigned-upload, l4-l7
+actors: evil Other_site | page Your_page | api API
+parts: store How the browser treats it
+pick: attack=XSS,CSRF; storage=localStorage,plain cookie,HttpOnly SameSite cookie
+in: attack="XSS"; storage="localStorage" => "token stolen"
+in: attack="CSRF"; storage="localStorage" => "safe"
+in: attack="CSRF"; storage="plain cookie" => "request accepted"
+in: attack="XSS"; storage="HttpOnly SameSite cookie" => "token safe"
+labels: XSS on localStorage | CSRF on localStorage | CSRF on a plain cookie | XSS on an HttpOnly cookie
+view: seq(T,{n:6}), store&&kv('store',{'a script can read it':store.scriptCanRead?'yes':'no','browser sends it by itself':store.sentByItself?'yes':'no','also from other sites':store.sentFromOtherSites?'yes':'no'},{hot:T.look,c:(k,v)=>v==='yes'?'bad':'ok'})
+call: tryAttack(attack, storage)
+code:
+interface Storage { scriptCanRead: boolean; sentByItself: boolean; sentFromOtherSites: boolean }
+
+function tryAttack(attack: string, storage: string): string {
+  const kinds: Record<string, Storage> = {
+    'localStorage':             { scriptCanRead: true,  sentByItself: false, sentFromOtherSites: false },
+    'plain cookie':             { scriptCanRead: true,  sentByItself: true,  sentFromOtherSites: true },
+    'HttpOnly SameSite cookie': { scriptCanRead: false, sentByItself: true,  sentFromOtherSites: false },
+  };
+  const store = kinds[storage];   //@ The login token is kept in: ${storage}. These three facts decide everything.
+  if (attack === 'XSS') {   //! T.look='a script can read it';   //@ [evil>page:script hidden in a comment] XSS: your page shows a comment without escaping it, so the attacker's script runs inside your page.
+    if (store.scriptCanRead) {
+      return 'token stolen';   //< [page>evil:token] The script reads the token and sends it away. The attacker can now log in from anywhere.
+    }
+    return 'token safe';   //< [page!evil:not readable] HttpOnly hides the cookie from every script, so it cannot be copied.
+  }
+  if (store.sentFromOtherSites) {   //! T.look='also from other sites';   //@ [evil>api:hidden form: POST /transfer] CSRF: the user visits another site, which quietly submits a form to your API. No script runs on your page.
+    return 'request accepted';   //< The browser attached the cookie by itself, so your API thinks the user sent this.
+  }
+  return 'safe';   //< [api>evil:401] ${store.sentByItself?'SameSite kept the cookie back, because the request came from another site.':'The browser never sends localStorage by itself, so the request has no token.'} Refused.
+}

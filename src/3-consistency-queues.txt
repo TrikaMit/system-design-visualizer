@@ -1,0 +1,592 @@
+=== cap | Consistency and contention | CAP: what to do when the network splits
+naive: Ask for consistency, availability and partition tolerance all together. Networks do fail, so the split is not optional.
+idea: Two copies of the data cannot talk to each other. A request arrives at one of them. Either refuse it, because the other copy might be newer (consistency), or answer with what you have (availability). While the network works, there is no such choice, only a trade between speed and freshness.
+use: The first non-functional question in a design | Choosing per feature: booking a seat and browsing events need different answers
+gain: AP stays up, CP stays right | Pick whichever failure your users can live with.
+cost: Errors, or old data | CP returns errors during a split. AP returns stale values and must merge later.
+nums: PACELC adds: with no partition, you still trade latency against consistency | Money, stock and bookings: consistency | Feeds, profiles, reviews: availability
+trap: The C in CAP means that every reader sees the latest write. The C in ACID means that the database's rules hold. They are different things.
+say: "Does every read need the latest write? For booking, yes. For browsing events, no, so I would choose per feature."
+also: quorum, replication, sql-vs-partitions
+map: us 0 0 US_client user | a 1.4 0 US_copy db | b 1.4 1 EU_copy db | eu 0 1 EU_client user
+links: us>a eu>b a>b
+vars: split
+parts: copies The two copies
+pick: mode=CP,AP
+in: mode="CP"; steps=["write $750","read","split","write $900","read","heal","read"] => ["ok","$750","split","error","error","healed","$750"]
+in: mode="AP"; steps=["write $750","read","split","write $900","read","heal","read"] => ["ok","$750","split","ok","$750","healed","$900"]
+labels: Choose consistency | Choose availability
+check: opsOk(steps,/^(write \$?\w{1,5}|read|split|heal)$/,10) || 'Use "write $900", "read", "split" and "heal"'
+view: ops(steps,T), arch(T,{gx:180,s:id=>id==='a'?copies?.us:id==='b'?copies?.eu:'',note:split?'the link between the copies is down':'the copies can talk'})
+call: run(mode, steps)
+code:
+function run(mode: string, steps: string[]): string[] {
+  const copies = { us: '$500', eu: '$500' };
+  let split = false;
+  return steps.map((step, n) => {   //! T.i=n;
+    const [action, value] = step.split(' ');
+    if (action === 'split' || action === 'heal') {
+      split = action === 'split';
+      if (!split) copies.eu = copies.us;   //! T.links=split?['us>a','eu>b']:['us>a','eu>b','a>b'];   //@ ${split?'The network between the copies fails. Both are running, but neither can reach the other.':'The link is back. The copies compare notes and agree on '+copies.us+'.'}
+      return split ? 'split' : 'healed';
+    }
+    if (split && mode === 'CP') {
+      return 'error';   //< [${action==='write'?'us>a:write; a!b:copy; a>us:503':'eu>b:read; b!a:latest?; b>eu:503'}] CP: this copy cannot confirm with the other one, so it refuses. Wrong data is never served.
+    }
+    if (action === 'write') {
+      copies.us = value;
+      if (!split) copies.eu = value;   //@ [us>a:write ${value}; a${split?'!':'>'}b:copy] ${split?'AP: accept the write on this side. The other copy does not know about it.':'Both copies now say '+value+'.'}
+      return 'ok';
+    }
+    return copies.eu;   //< [eu>b:read; b>eu:${copies.eu}] ${copies.eu===copies.us?'The European reader sees the latest value.':'AP: the European reader gets an answer, but it is old. The latest is '+copies.us+'.'}
+  });
+}
+=== quorum | Consistency and contention | Quorum reads and writes: R + W > N
+naive: Write to one copy and read from any. You may well read a copy that has not heard the news.
+idea: With N copies, a write waits for W of them and a read asks R of them. If R + W is more than N, the two groups must share at least one copy, so a read always meets someone who has the latest write. The version number says which answer is newest.
+use: Tuning consistency in Cassandra or Dynamo-style stores | Explaining how a cluster survives a failed node
+gain: Fresh reads, nodes may fail | With N = 3 and R = W = 2, one node can be down.
+cost: Several replies per request | You wait for the slowest of the R or W nodes that you need.
+nums: Majority = N / 2 + 1, rounded down | 5 nodes tolerate 2 failures, and so do 6 | N=3, W=2, R=2 is the usual choice
+trap: R + W > N means that a read can see the latest completed write. It does not order two writes that happen at the same moment.
+say: "Three replicas, quorum reads and writes. We can lose one node and still read our own writes."
+also: cap, replication, distributed-lock
+vars: newest
+parts: replicas Replicas
+in: n=3; w=2; r=2 => "new"
+in: n=3; w=1; r=1 => "old"
+in: n=5; w=3; r=3 => "new"
+labels: 2 + 2 > 3 | 1 + 1 is not enough | 3 + 3 > 5
+check: int(n,1,7)&&int(w,1,n)&&int(r,1,n) || 'Use n from 1 to 7, with w and r between 1 and n'
+view: replicas&&tbl('replicas',[['id','replica'],['value','value'],['version','version'],['role','took part in']],replicas.map((x,i)=>({id:i+1,...x,role:[i<w&&T.wrote?'write':'',i>=n-r&&T.read?'read':''].filter(Boolean).join(' and ')})),{c:(x,i)=>x.role==='write and read'?'on':x.role==='read'?'cmp':x.role==='write'?'ok':''}), row('overlap',[w,r,n],{bars:true,max:Math.max(n,w+r),lab:i=>['W','R','N'][i],note:w+' + '+r+(w+r>n?' > ':' is not more than ')+n,c:i=>i===2?'dim':w+r>n?'ok':'bad'})
+call: writeThenRead(n, w, r)
+code:
+function writeThenRead(n: number, w: number, r: number): string {
+  const replicas = Array.from({ length: n }, () => ({ value: 'old', version: 1 }));   //@ ${n} copies, all at version 1.
+  for (let i = 0; i < w; i++) {
+    replicas[i] = { value: 'new', version: 2 };   //! T.wrote=1;   //@ Replica ${i+1} confirms the write. ${i+1<w?'Still waiting for '+(w-i-1)+' more.':'That is W = '+w+', so the client is told "saved".'}
+  }
+  // Worst case: the read asks the replicas that the write reached last or not at all
+  const asked = replicas.slice(n - r);   //! T.read=1;   //@ A read asks ${r} replica(s). Take the worst luck: the ones least likely to have the write.
+  const newest = asked.reduce((best, reply) => reply.version > best.version ? reply : best);
+  return newest.value;   //< The newest version among the replies is ${newest.version}, so the reader sees "${newest.value}". ${w+r>n?'The groups had to overlap, so this holds with any luck.':'No overlap, so the read missed the write.'}
+}
+=== conditional-write | Consistency and contention | Lost updates and conditional writes
+naive: Read the count, check it in your code, then write the new count. Two buyers can both read 1 before either writes.
+idea: Put the check inside the write: UPDATE … WHERE seats > 0. The database does the check and the change as one step, so nobody can slip in between. The loser's update simply matches zero rows.
+use: The check can be written as a condition on the row you are changing | Counters, claiming a job, changing a status
+gain: Correct, with no lock to manage | One statement, one round trip.
+cost: Only simple checks | The condition must be something the database can evaluate on that row.
+nums: SQL: WHERE | DynamoDB: ConditionExpression | Redis: SET NX | HTTP: If-Match
+trap: Zero rows changed is not an error. If you do not check the row count, the code goes on and creates a ticket for a seat that was never sold.
+say: "First choice is a conditional update, and I check the affected row count before inserting the ticket."
+also: optimistic-locking, pessimistic-locking, distributed-lock, idempotency
+actors: ana Ana | db Database | ben Ben
+vars: seats sold
+pick: approach=read then write,conditional write
+in: approach="read then write" => [2,-1]
+in: approach="conditional write" => [1,0]
+labels: Read, check, write | Check inside the write
+view: seq(T,{n:8}), kv('concert row',{'available seats':seats??1},{c:(k,v)=>v<0?'bad':''}), kv('tickets sold',{sold:sold||0},{c:(k,v)=>v>1?'bad':'ok'})
+call: sell(approach)
+code:
+function sell(approach: string): [number, number] {
+  let seats = 1; // one seat left
+  let sold = 0;
+  const buyers = ['ana', 'ben'];
+
+  if (approach === 'read then write') {
+    const seen = buyers.map(() => seats);   //@ [ana>db:SELECT seats; db>ana:1; ben>db:SELECT seats; db>ben:1] Both buyers read the count before either one writes. Both see 1.
+    buyers.forEach((buyer, i) => {
+      if (seen[i] > 0) { // checked in the app, on old data
+        seats = seats - 1;
+        sold++;   //@ [${buyer}>db:seats = seats - 1] ${buyer} saw 1, so the app goes ahead. Seats left: ${seats}. Tickets sold: ${sold}.
+      }
+    });
+    return [sold, seats];   //< Two tickets for one seat. Each step was fine by itself. The gap between them was not.
+  }
+
+  for (const buyer of buyers) {
+    let rowsChanged = 0;
+    // UPDATE concerts SET seats = seats - 1 WHERE id = 7 AND seats > 0
+    if (seats > 0) {
+      seats--;
+      rowsChanged = 1;
+    }   //@ [${buyer}>db:UPDATE … WHERE seats > 0; db>${buyer}:${rowsChanged} row(s) changed] The check and the change are one step. ${rowsChanged?buyer+' got the seat.':'No seats are left, so nothing matched for '+buyer+'.'}
+    if (rowsChanged === 1) sold++; // only now create the ticket
+  }
+  return [sold, seats];   //< One seat, one ticket. ${sold===1?'The second buyer is told that it is sold out.':''}
+}
+=== optimistic-locking | Consistency and contention | Optimistic concurrency with a version number
+naive: Lock the row on every read, in case someone else wants it. Most of the time nobody does.
+idea: Read the row together with its version. Do your work. When you write, say "only if the version is still what I read". If someone got there first, zero rows match, so you read again and retry. Nobody waits for a lock, and only real conflicts cost anything.
+use: Conflicts are rare | You must read, decide in code, then write
+gain: No waiting | Readers and writers never block each other.
+cost: Retries under pressure | With many writers on one row, most attempts are thrown away.
+nums: N writers at the same moment need up to N × (N + 1) / 2 attempts | ETag with If-Match is the same idea over HTTP
+trap: Use a version that only goes up. If you compare a business value such as the review count, it can change from 100 to 99 and back to 100, and you miss it. This is the ABA problem.
+say: "Two people rarely edit the same listing, so a version column with a retry is enough."
+also: conditional-write, pessimistic-locking, cache-versioning
+vars: attempts round
+parts: record The row; waiting Writers and the version they read
+in: stars=[5,1] => [3,3]
+in: stars=[5,4,3,5] => [4.25,10]
+labels: Two reviewers | Four reviewers
+check: stars.length>=1&&stars.length<=6&&stars.every(s=>int(s,1,5)) || 'Use 1 to 6 star ratings from 1 to 5'
+view: record&&kv('record',{'stars total':record.total,reviews:record.count,version:record.version}), waiting&&tbl('waiting',[['stars','review'],['v','read version'],['state','state']],waiting.map(w=>({stars:w.star+(w.star===1?' star':' stars'),v:w.read.version,state:T.done&&T.done.has(w)?'saved':T.fail&&T.fail.has(w)?'must retry':''})),{c:w=>w.state==='saved'?'ok':w.state==='must retry'?'bad':''}), kv('attempts',{made:attempts||0,needed:stars.length})
+call: addReviews(stars)
+code:
+interface Row { total: number; count: number; version: number }
+
+function addReviews(stars: number[]): [number, number] {
+  let record: Row = { total: 0, count: 0, version: 1 };
+  let attempts = 0;
+  let waiting = stars.map(star => ({ star, read: record }));   //! T.done=new Set();T.fail=new Set();   //@ ${stars.length} people submit at once. Each server reads the row at version 1.
+  while (waiting.length > 0) {
+    const retry: number[] = [];
+    for (const { star, read } of waiting) {   //! const w=waiting.find(x=>x.star===star&&x.read===read&&!T.done.has(x)&&!T.fail.has(x));
+      attempts++;
+      // UPDATE … SET …, version = version + 1 WHERE id = 7 AND version = read.version
+      if (record.version !== read.version) {
+        retry.push(star);   //! T.fail.add(w);   //@ The ${star}-star review expects version ${read.version}, but the row is at ${record.version}. Zero rows match, so nothing is overwritten.
+        continue;
+      }
+      record = { total: read.total + star, count: read.count + 1, version: record.version + 1 };   //! T.done.add(w);   //@ The ${star}-star review still matches version ${read.version}. Saved, and the row is now version ${record.version}.
+    }
+    waiting = retry.map(star => ({ star, read: record }));   //! if(!waiting.length)break;T.done=new Set();T.fail=new Set();   //@ ${waiting.length} writer(s) read the row again, now at version ${record.version}, and retry.
+  }
+  return [record.total / record.count, attempts];   //< Every review counted, average ${+(record.total/record.count).toFixed(2)}. It took ${attempts} attempts for ${stars.length} reviews.
+}
+=== pessimistic-locking | Consistency and contention | Pessimistic locks and deadlock
+naive: Lock rows in whatever order the code happens to reach them.
+idea: SELECT … FOR UPDATE locks a row until the transaction ends, so nobody can change it while your code decides. If two transactions lock the same rows in opposite orders, each waits for the other forever. Always locking in one fixed order, such as by id, makes that circle impossible.
+use: Conflicts are common, so retries would waste work | The decision needs application code, such as finding four seats together
+gain: No wasted work | Whoever holds the lock will succeed. The others wait their turn.
+cost: Everyone else waits | Long transactions hold up the whole line.
+nums: Hold locks for milliseconds | Databases detect deadlocks and abort one side, so be ready to retry
+trap: Never call a payment provider while holding a row lock. A three-second API call becomes a three-second lock.
+say: "Four seats together cannot be a WHERE clause, so I lock those rows, always in seat order, and commit quickly."
+also: optimistic-locking, conditional-write, distributed-lock, isolation-levels
+vars: tx want owner
+parts: locks Who holds which lock
+pick: order=as written,sorted
+in: order="as written" => "deadlock"
+in: order="sorted" => "both done"
+labels: Opposite orders | Same order
+view: tbl('transfers',[['tx','transaction'],['wants','locks, in order'],['state','state']],['T1','T2'].map(t=>({tx:t+(t==='T1'?': ana pays ben':': ben pays ana'),wants:T.plans?T.plans[t].join(', then '):'',state:T.st[t]})),{c:(r,i)=>r.state==='done'?'ok':r.state.startsWith('waits')?'bad':tx==='T'+(i+1)?'on':''}), locks&&kv('locks',locks,{hot:want})
+setup: T.st={T1:'ready',T2:'ready'};
+call: transfer(order)
+code:
+function transfer(order: string): string {
+  const locks = new Map<string, string>(); // row to transaction
+  const plans: Record<string, string[]> = { T1: ['ana', 'ben'], T2: ['ben', 'ana'] };   //! T.plans=plans;
+  if (order === 'sorted') for (const tx in plans) plans[tx].sort();   //@ T1 moves money from ana to ben, T2 from ben to ana. Both need both rows. ${order==='sorted'?'Locks are taken in name order.':'Each locks the payer first.'}
+  const waitsFor: Record<string, string> = {};
+  const done = new Set<string>();
+  for (let turn = 0; done.size < 2; turn++) {
+    const tx = turn % 2 === 0 ? 'T1' : 'T2'; // the two take turns
+    if (done.has(tx)) continue;
+    const want = plans[tx].find(row => locks.get(row) !== tx);
+    if (want === undefined) {
+      for (const row of plans[tx]) locks.delete(row);
+      done.add(tx);   //! T.st[tx]='done';   //@ ${tx} holds both rows. It moves the money, commits, and releases its locks.
+      continue;
+    }
+    const owner = locks.get(want);
+    if (owner === undefined) {
+      locks.set(want, tx);
+      delete waitsFor[tx];   //! T.st[tx]='holds '+plans[tx].filter(r=>locks.get(r)===tx).join(', ');   //@ ${tx} locks ${want}.
+    } else {
+      waitsFor[tx] = owner;   //! T.st[tx]='waits for '+owner;   //@ ${tx} wants ${want}, but ${owner} holds it. ${tx} waits.
+      if (waitsFor[owner] === tx) {
+        return 'deadlock';   //< T1 waits for T2 and T2 waits for T1. Neither can ever go on. A real database would abort one of them.
+      }
+    }
+  }
+  return 'both done';   //< The second transaction waited, but it held nothing the first one needed. No circle, no deadlock.
+}
+=== isolation-levels | Consistency and contention | Isolation levels: what one transaction can see
+naive: Assume that a transaction sees a frozen database. At the default level in PostgreSQL it does not.
+idea: The database keeps several versions of a row. The isolation level decides which one your SELECT gets. Read Committed picks the latest committed version for each statement, so two identical reads can differ. Repeatable Read picks one moment at the start and uses it for the whole transaction.
+use: A report reads the same rows more than once | Explaining why two reads in one transaction disagree
+gain: Stronger = fewer surprises | Each level rules out one more kind of odd result.
+cost: Stronger = more aborts | The strict levels track more and make some transactions retry.
+nums: PostgreSQL default: Read Committed | MySQL InnoDB default: Repeatable Read
+trap: Read Committed stops you from seeing uncommitted data. It does not stop a value from changing between two reads. That needs Repeatable Read.
+say: "The default, Read Committed, is fine for single statements. For a report that reads twice, I would use Repeatable Read."
+also: write-skew, pessimistic-locking, optimistic-locking
+actors: t1 T1:_report | db Database | t2 T2:_deposit
+vars: snapshot
+parts: versions Versions of the row; seen T1 has seen
+pick: level=READ UNCOMMITTED,READ COMMITTED,REPEATABLE READ
+in: level="READ UNCOMMITTED" => [100,150,150]
+in: level="READ COMMITTED" => [100,100,150]
+in: level="REPEATABLE READ" => [100,100,100]
+labels: Read Uncommitted | Read Committed | Repeatable Read
+view: seq(T,{n:8}), versions&&tbl('versions',[['value','balance'],['at','committed at']],versions.map(v=>({value:v.value,at:v.committedAt===Infinity?'not yet':v.committedAt})),{c:r=>r.at==='not yet'?'bad':''}), seen&&items('seen',seen,{c:(v,i)=>i&&v!==seen[i-1]?'bad':'ok',note:'three identical SELECTs'})
+call: report(level)
+code:
+function report(level: string): number[] {
+  const versions = [{ value: 100, committedAt: 0 }];
+  const seen: number[] = [];
+  const snapshot = 1; // the moment T1 began
+
+  function select(now: number): void {
+    let visibleUpTo = now;                                    // Read Committed: latest committed
+    if (level === 'READ UNCOMMITTED') visibleUpTo = Infinity; // even unfinished work
+    if (level === 'REPEATABLE READ') visibleUpTo = snapshot;  // frozen at the start
+    const version = versions.filter(v => v.committedAt <= visibleUpTo).pop()!;
+    seen.push(version.value);   //@ [t1>db:SELECT balance; db>t1:${version.value}] ${level==='READ UNCOMMITTED'?'Takes the newest version, finished or not.':level==='READ COMMITTED'?'Takes the latest version committed by now, time '+now+'.':'Takes the version that was committed when T1 began.'} T1 sees ${version.value}.
+  }
+
+  select(1);
+  versions.push({ value: 150, committedAt: Infinity });   //@ [t2>db:UPDATE balance = 150] T2 changes the balance but has not committed. There are now two versions of the row.
+  select(2);
+  versions[1].committedAt = 3;   //@ [t2>db:COMMIT] T2 commits. The new version is now official.
+  select(4);
+  return seen;   //< ${level==='READ UNCOMMITTED'?'The second read used data that might still have been rolled back: a dirty read.':level==='READ COMMITTED'?'No dirty read, but the second and third reads disagree: a non-repeatable read.':'All three reads agree.'}
+}
+=== write-skew | Consistency and contention | Write skew
+naive: Check a rule across several rows, then change your own row. Two people can each pass the check at the same moment.
+idea: Both doctors read "two of us are on call" and both step down. They changed different rows, so there is no shared row to lock or version. Serializable isolation tracks what each transaction read, notices that the two depend on each other, and aborts one. It is often cheaper to put the rule into one row that both must change.
+use: A rule covers several rows: at least one on call, no overlapping bookings, a budget across accounts
+gain: Rules hold across rows | Even when the transactions touch different rows.
+cost: Tracking and retries | Serializable watches every read, and the loser must start again.
+nums: Of the standard levels, only Serializable is guaranteed to stop this
+trap: Row locks and version checks on your own row do not help here, because nobody else is changing your row.
+say: "This rule spans rows, so I would keep an on-call count on the team row and use a conditional update on it."
+also: isolation-levels, conditional-write, pessimistic-locking
+actors: ana Ana | db Database | ben Ben
+parts: onCall On-call table
+pick: approach=REPEATABLE READ,SERIALIZABLE,one counter row
+in: approach="REPEATABLE READ" => 0
+in: approach="SERIALIZABLE" => 1
+in: approach="one counter row" => 1
+labels: Repeatable Read | Serializable | Rule in one row
+view: seq(T,{n:8}), onCall&&kv('onCall',onCall,{t:v=>v?'on call':'off',c:(k,v)=>v?'ok':'dim'}), T.team!==undefined&&kv('team row',{'on call count':T.team})
+call: stepDown(approach)
+code:
+function stepDown(approach: string): number {
+  const onCall: Record<string, boolean> = { ana: true, ben: true };
+  const count = () => Object.values(onCall).filter(Boolean).length;
+
+  if (approach === 'one counter row') {
+    let teamCount = 2; // the rule now lives in one shared row   //! T.team=teamCount;
+    for (const person of ['ana', 'ben']) {
+      // UPDATE teams SET on_call = on_call - 1 WHERE id = 3 AND on_call > 1
+      if (teamCount > 1) {
+        teamCount--;
+        onCall[person] = false;   //! T.team=teamCount;   //@ [${person}>db:UPDATE … WHERE on_call > 1; db>${person}:1 row] The count was above 1, so ${person} may step down. The count is now ${teamCount}.
+      } else {
+        // zero rows changed: stay on call   //@ [${person}>db:UPDATE … WHERE on_call > 1; db>${person}:0 rows] The count is already 1, so ${person} has to stay.
+      }
+    }
+    return count();   //< Both had to change the same row, so the second one saw the first one's change.
+  }
+
+  const seen = { ana: count(), ben: count() };   //@ [ana>db:how many on call?; db>ana:2; ben>db:how many on call?; db>ben:2] Both check at the same moment. Both are told 2, so each believes that the other one stays.
+  if (seen.ana > 1) onCall.ana = false;   //@ [ana>db:ana = off, COMMIT] Ana updates her own row and commits.
+  if (approach === 'SERIALIZABLE') {
+    return count();   //< [ben>db:ben = off, COMMIT; db>ben:serialization error] Ben's decision was based on a count that Ana has since changed. The database aborts him. On retry he will see 1 and stay.
+  }
+  if (seen.ben > 1) onCall.ben = false;   //@ [ben>db:ben = off, COMMIT] Ben updates his own row and commits. Different rows, so there was no conflict to notice.
+  return count();   //< Nobody is on call. Each transaction was correct by itself.
+}
+=== distributed-lock | Consistency and contention | Distributed lock with an expiry time
+naive: Hold a database transaction open for ten minutes while the user types a card number.
+idea: Store the lock as data: who holds it, and when it runs out. Redis can set a key only if it does not exist, with an expiry, in one step (SET NX EX). If the holder disappears, the lock clears itself. Each grant also gets a rising number, so storage can refuse a late write from an old holder.
+use: Holding something across several requests or an outside call | Seat holds, driver offers, one worker per scheduled job
+gain: Outlives one transaction | Any server can check it, and nobody has to clean up.
+cost: Not airtight | A holder that stalls past the expiry may believe it still has the lock.
+nums: Seat hold: about 10 minutes | Ride offer: about 10 seconds
+trap: Check that the lock is still yours before deleting it. Otherwise a slow holder deletes the next person's lock.
+say: "Redis holds the seat for ten minutes. The database still makes the final check, so a lost lock can never cause a double sale."
+also: conditional-write, pessimistic-locking, ticketmaster
+vars: now token
+parts: key Key in Redis
+in: steps=["lock ana","wait 4","lock ben","wait 7","lock ben","save ben","save ana","unlock ana"]; ttl=10 => ["token 1","4s","no","11s","token 2","saved","refused","not yours"]
+in: steps=["lock ana","save ana","unlock ana","lock ben"]; ttl=10 => ["token 1","saved","freed","token 2"]
+labels: The lock runs out | Everything on time
+check: opsOk(steps,/^(lock|unlock|save) (ana|ben|cat)$|^wait \d{1,2}$/,12)&&int(ttl,1,99) || 'Use "lock ana", "unlock ana", "save ana" and "wait 4". People: ana, ben, cat'
+view: ops(steps,T), lanes('who holds the seat',['ana','ben','cat'].map(p=>[p,T.held.filter(h=>h[0]===p).map(h=>[h[1],h[2],'token '+h[3],h[2]>now&&key&&key.token===h[3]?'on':'dim'])]).filter(r=>r[1].length||r[0]!=='cat'),{lo:0,hi:Math.max(20,(now||0)+ttl),now,unit:'seconds'}), kv('key',key?{owner:key.owner,'expires at':key.expires+' s',token:key.token}:{}), kv('storage',{'highest token seen':highest||0})
+setup: T.held=[];
+call: run(steps, ttl)
+code:
+function run(steps: string[], ttl: number): string[] {
+  let key: { owner: string; expires: number; token: number } | null = null; // in Redis
+  let now = 0, lastToken = 0;
+  let highest = 0; // kept by the storage
+  const tokens: Record<string, number> = {};
+  return steps.map((step, n) => {   //! T.i=n;
+    const [action, who] = step.split(' ');
+    if (action === 'wait') {
+      now += Number(who);
+      if (key && key.expires <= now) key = null;   //@ It is now ${now} s. ${key?'The lock is still held by '+key.owner+'.':'No live lock. Redis removes a key once its time is up.'}
+      return now + 's';
+    }
+    if (action === 'lock') {
+      if (key) return 'no';   //< SET seat ${who} NX EX ${ttl}: ${key?'refused, because '+key.owner+' holds it until '+key.expires+' s.':'the key does not exist, so it can be set.'}
+      const token = ++lastToken;
+      key = { owner: who, expires: now + ttl, token };
+      tokens[who] = token;   //! T.held.push([who,now,now+ttl,token]);   //@ ${who} gets the lock until ${now+ttl} s, with token ${token}.
+      return 'token ' + token;
+    }
+    if (action === 'unlock') {
+      if (key?.owner !== who) return 'not yours';   //< ${who} asks to unlock. ${key?.owner===who?'The lock is still theirs, so delete it.':'The lock is not theirs any more, so leave it alone.'}
+      key = null;   //! const h=T.held[T.held.length-1];h[2]=Math.max(now,h[1]+.5);   //@ The seat is free again.
+      return 'freed';
+    }
+    if ((tokens[who] ?? 0) < highest) {
+      return 'refused';   //< ${who} saves with token ${tokens[who]}, but storage has already seen ${highest}. An old holder woke up late, so it is refused.
+    }
+    highest = tokens[who] ?? 0;   //@ ${who} saves with token ${highest}. Storage remembers the highest token it has seen.
+    return 'saved';
+  });
+}
+=== job-queue | Queues and workflows | Job queue: retries, timeouts and dead letters
+naive: Do the slow work inside the web request. After 30 to 60 seconds something in between gives up, and the user sees an error.
+idea: Save a job, put its id on a queue, and answer straight away. A worker takes the job, which hides it from the other workers for a while. If the worker finishes, it deletes the job. If the worker dies, the job shows up again for someone else. A job that keeps failing moves to a dead letter queue, so it cannot block the rest.
+use: Anything over a few seconds: video, PDFs, bulk email | Work that needs different machines than the web servers
+gain: Instant response | Web servers and workers scale separately, and a crash loses nothing.
+cost: More to run and watch | A queue, workers, job status, retries and alerts.
+nums: Retry 3 to 5 times, then dead letter | Web requests usually time out after 30 to 60 s | SQS messages can be up to 1 MB, so pass an id, not the data
+trap: A job can run twice: the worker may finish and die before deleting it. Make each job safe to repeat.
+say: "The API returns a job id at once. Workers pull from SQS, and after three failures a job goes to the dead letter queue."
+also: idempotency, queue-bursts, partitions, durable-execution
+map: api 0 0 API | queue 1.25 0 Queue queue | worker 2.5 0 Worker | dead 1.25 1 Dead_letters queue
+links: api>queue queue>worker queue>dead
+vars: name attempt
+parts: queue Queue; done Done; dead Dead letter queue
+in: jobs=[["resize",0],["email",1],["poison",9]]; maxAttempts=3 => [["resize","email"],["poison"]]
+in: jobs=[["pdf",0],["video",2]]; maxAttempts=3 => [["pdf","video"],[]]
+labels: One job always fails | A slow starter succeeds
+check: jobs.length>=1&&jobs.length<=5&&jobs.every(j=>j.length===2&&/^[a-z]{1,8}$/.test(j[0])&&int(j[1],0,9))&&int(maxAttempts,1,5) || 'Write each job as ["name", times it fails first]. Use 1 to 5 jobs'
+view: arch(T,{gx:150,s:id=>id==='queue'?queue.length+' waiting':id==='worker'?T.w||'idle':id==='dead'?dead.length+' stuck':''}), queue&&items('queue',queue,{t:j=>j.name+(j.attempt?' (try '+(j.attempt+1)+')':'')}), done&&items('done',done,{c:()=>'ok'}), dead&&items('dead',dead,{c:()=>'bad'})
+call: work(jobs, maxAttempts)
+code:
+function work(jobs: [string, number][], maxAttempts: number): [string[], string[]] {
+  const queue = jobs.map(([name, failures]) => ({ name, failures, attempt: 0 }));
+  const done: string[] = [], dead: string[] = [];   //@ [api>queue:${jobs.length} job ids] The API saves each job, queues its id, and has already answered the user.
+  while (queue.length > 0) {
+    const job = queue.shift()!;
+    const { name } = job;
+    const attempt = ++job.attempt;   //! T.w=name;   //@ [queue>worker:${name}] A worker takes "${name}", try ${attempt}. The job is hidden from other workers, not deleted.
+    if (attempt > job.failures) {
+      done.push(name);   //! T.w='';   //@ [worker>queue:delete ${name}] It worked. The worker deletes the job and marks it complete.
+      continue;
+    }
+    if (attempt === maxAttempts) {
+      dead.push(name);   //! T.w='';   //@ [queue>dead:${name}] Failed ${attempt} times. Move it aside for a person to look at, so that it stops using up workers.
+      continue;
+    }
+    queue.push(job);   //! T.w='';   //@ [worker!queue:no delete] The worker crashed on "${name}" and never deleted it. When the timeout ends, the job becomes visible again.
+  }
+  return [done, dead];   //< ${done.length} done, ${dead.length} in the dead letter queue. ${dead.length?'Set an alert on that queue: it usually means a bug.':'Nothing was lost.'}
+}
+=== idempotency | Queues and workflows | Idempotency keys
+naive: Run the request again when it arrives again. A timeout followed by a retry then charges the card twice.
+idea: The client sends a unique key with each action and reuses it when it retries. The server writes down "in progress" before acting and "completed" with the result afterwards. A repeat with a completed key gets the saved result. A repeat that finds "in progress" means that a crash happened somewhere in the middle, so check before acting.
+use: Payments, orders, emails, webhooks | Anything that a queue or client may deliver twice
+gain: Safe retries | At least once delivery, but the effect happens once.
+cost: Store keys and results | One lookup and two writes per request.
+nums: Stripe can remove an idempotency key once it is at least 24 hours old
+trap: Checking the key and doing the action are two steps, and a crash can fall between them. Record both sides of the action, so that the uncertain cases can be seen.
+say: "Every charge carries an idempotency key made from the order id, so a retry returns the first result."
+also: job-queue, conditional-write, durable-execution, backoff
+actors: client Client | server Server | card Card_network
+vars: charges
+parts: keys Saved keys
+in: steps=["pay k1","pay k1","pay k2 crash","pay k2"] => ["charged","same result","crashed","check first"]
+in: steps=["pay k1","pay k2","pay k1"] => ["charged","charged","same result"]
+labels: A retry and a crash | Two orders
+check: opsOk(steps,/^pay k\d( crash)?$/,8) || 'Write "pay k1" or "pay k1 crash"'
+view: ops(steps,T), seq(T,{n:7}), keys&&kv('keys',keys,{hot:T.key,c:(k,v)=>v==='completed'?'ok':'bad'}), kv('card charged',{times:charges||0})
+call: run(steps)
+code:
+function run(steps: string[]): string[] {
+  const keys: Record<string, string> = {}; // kept in the database
+  let charges = 0;
+  return steps.map((step, n) => {   //! T.i=n;
+    const [, key, crash] = step.split(' ');   //! T.key=key;   //@ [client>server:pay, key ${key}] The client asks to pay, with key ${key}.
+    if (keys[key] === 'completed') {
+      return 'same result';   //< [server>client:saved result] This key is already completed. Return the saved result. The card is not touched.
+    }
+    if (keys[key] === 'in progress') {
+      return 'check first';   //< [server>card:was ${key} charged?] An earlier attempt started and never finished. Ask the card network what happened. Do not simply charge again.
+    }
+    keys[key] = 'in progress';   //@ New key. Write "in progress" before doing anything that cannot be undone.
+    charges++;   //@ [server>card:charge $20; card>server:approved] Charge the card.
+    if (crash) {
+      return 'crashed';   //< [server!client:no answer] The server dies before it can write "completed". The client only sees a timeout, and will retry.
+    }
+    keys[key] = 'completed';   //@ [server>client:paid] Write "completed" with the result, then answer.
+    return 'charged';
+  });
+}
+=== partitions | Queues and workflows | Kafka partitions and consumer groups
+naive: Let any worker take any message. Two events for the same order can then be handled at the same time, in the wrong order.
+idea: A topic is split into partitions, and each partition is an ordered log. The key picks the partition, so all events with the same key stay in order. Within a consumer group, each partition is read by one worker. That is what keeps the order, and it is also the limit on how many workers can help.
+use: Order matters per user, order or device | Several teams need the same events, each at its own pace
+gain: Order per key, plus scale | Each group reads the whole stream independently.
+cost: Workers capped at partitions | Extra workers in a group sit idle.
+nums: Order holds inside a partition, not across them | Events stay after reading, so they can be replayed
+trap: A very popular key fills one partition, and only one worker can read it. Adding workers does not help.
+say: "I would key by order id, so events for one order stay in sequence, with enough partitions for our peak number of workers."
+also: job-queue, shard-keys, hot-keys, write-batching
+vars: event p
+parts: log Partitions; readers Which worker reads what
+helpers: hash
+in: events=["o1 placed","o2 placed","o1 paid","o4 placed","o2 paid","o1 shipped"]; partitions=3; workers=2 => {"w1":["o2 placed","o2 paid","o1 placed","o1 paid","o1 shipped"],"w2":["o4 placed"]}
+in: events=["o1 placed","o2 placed","o1 paid","o4 placed","o2 paid","o1 shipped"]; partitions=2; workers=3 => {"w1":["o2 placed","o4 placed","o2 paid"],"w2":["o1 placed","o1 paid","o1 shipped"],"w3":[]}
+labels: 3 partitions, 2 workers | 2 partitions, 3 workers
+check: opsOk(events,/^\w{1,4} \w{1,8}$/,10)&&int(partitions,1,4)&&int(workers,1,5) || 'Write "o1 placed". Use 1 to 4 partitions and 1 to 5 workers'
+view: items('events',events,{c:(v,i)=>i===T.i?'on':i<T.i?'dim':''}), log&&panel('log',log.map((l,i)=>'<div class="chips fileln"><small>partition '+i+(readers?', read by w'+(i%workers+1):'')+'</small>'+(l.map((e,j)=>'<span class="chip '+(T.at?(T.at[0]===i&&T.at[1]===j?'on':'dim'):i===p&&j===l.length-1?'on':'')+'">'+esc(e)+'</span>').join('')||'<small>empty</small>')+'</div>').join('')), readers&&tbl('readers',['worker','handled'],Object.entries(readers).map(([w,h])=>({worker:w,handled:h.join(', ')||(T.idle&&T.idle.includes(w)?'idle: no partition left':'')})),{c:r=>T.idle&&T.idle.includes(r.worker)?'dim':''})
+call: consume(events, partitions, workers)
+code:
+function consume(events: string[], partitions: number, workers: number): Record<string, string[]> {
+  const log: string[][] = Array.from({ length: partitions }, () => []);
+  events.forEach((event, i) => {   //! T.i=i;
+    const key = event.split(' ')[0];
+    const p = hash(key) % partitions;
+    log[p].push(event);   //@ hash("${key}") % ${partitions} = ${p}. Every event for ${key} goes to the end of partition ${p}.
+  });   //! T.i=events.length;
+  const readers: Record<string, string[]> = {};
+  for (let w = 1; w <= workers; w++) readers['w' + w] = [];   //! T.idle=Array.from({length:workers},(_,i)=>i).filter(i=>i>=partitions).map(i=>'w'+(i+1));
+  log.forEach((messages, p) => {
+    const worker = 'w' + (p % workers + 1); // one worker per partition
+    messages.forEach((message, offset) => {
+      readers[worker].push(message);   //! T.at=[p,offset];   //@ ${worker} reads partition ${p} at offset ${offset}: "${message}". Then it saves that offset, so a replacement knows where to continue.
+    });
+  });   //! T.at=null;
+  return readers;   //< Each key was handled by one worker, in order. ${workers>partitions?(workers-partitions)+' worker(s) had nothing to read: there are only '+partitions+' partitions.':'Adding workers helps until there are '+partitions+'.'}
+}
+=== two-phase-commit | Queues and workflows | Two-phase commit and why it blocks
+naive: Commit on each database in turn. If the second one fails, the first has already committed.
+idea: A coordinator first asks everyone to prepare. Each participant locks its rows and promises that it can commit. Only when all have promised does the coordinator say "commit". The weak point is in between: someone who has promised may not change their mind, so if the coordinator disappears, they wait with their locks held.
+use: A few databases that you control and that must agree exactly | Explaining why people choose a saga instead
+gain: All or nothing | Every participant commits, or none does.
+cost: Locks held across the network | The slowest participant sets the pace, and a dead coordinator freezes everyone.
+nums: Two round trips to every participant | Outside services such as a card network do not take part
+trap: "Prepared" is not "committed". A prepared participant cannot decide by itself, and that is why it blocks.
+say: "I would avoid 2PC across services. A saga gives up isolation for a moment, but nothing stays locked."
+also: saga, sql-vs-partitions, pessimistic-locking
+map: c 0 0.5 Coordinator | orders 1.7 0 Orders db | stock 1.7 1 Stock db
+links: c>orders c>stock
+parts: state State of each database
+pick: scenario=everyone agrees,stock says no,coordinator dies
+in: scenario="everyone agrees" => {"orders":"committed","stock":"committed"}
+in: scenario="stock says no" => {"orders":"rolled back","stock":"rolled back"}
+in: scenario="coordinator dies" => {"orders":"prepared, locked","stock":"prepared, locked"}
+labels: Everyone agrees | One says no | The coordinator dies
+view: arch(T,{gx:165,s:id=>state&&state[id]||''}), state&&kv('state',state,{c:(k,v)=>v==='committed'?'ok':v.includes('locked')?'bad':v==='rolled back'?'dim':''})
+call: commit(scenario)
+code:
+function commit(scenario: string): Record<string, string> {
+  const state: Record<string, string> = { orders: 'working', stock: 'working' };
+
+  // Phase 1: prepare
+  let allReady = true;
+  for (const db in state) {
+    const canCommit = !(db === 'stock' && scenario === 'stock says no');
+    state[db] = canCommit ? 'prepared, locked' : 'cannot commit';   //@ [c>${db}:prepare; ${db}>c:${canCommit?'yes':'no'}] ${canCommit?db+' locks its rows and promises that it can commit.':db+' cannot do it: the item is sold out.'}
+    if (!canCommit) allReady = false;
+  }
+
+  if (scenario === 'coordinator dies') {
+    return state;   //! T.down=['c'];   //< The coordinator dies before phase 2. Both databases promised, so neither may decide alone. Their rows stay locked until it comes back.
+  }
+
+  // Phase 2: commit or roll back
+  for (const db in state) {
+    state[db] = allReady ? 'committed' : 'rolled back';   //@ [c>${db}:${allReady?'commit':'roll back'}] ${allReady?'Everyone said yes, so '+db+' commits and unlocks.':'Someone said no, so '+db+' undoes its work and unlocks.'}
+  }
+  return state;   //< ${allReady?'Both committed.':'Neither committed. That is the promise of 2PC: all or nothing.'}
+}
+=== saga | Queues and workflows | Saga: undo instead of lock
+naive: Call the services one after another and hope. If shipping fails, the customer has paid for nothing.
+idea: Split the process into steps that each commit by themselves, and write an undo action for each one. If a step fails, run the undo actions of the finished steps in reverse order. Nothing is locked along the way. For a moment others can see a half-finished order, so show it as "pending".
+use: One process spans several services | "If this fails, undo that"
+gain: No locks across services | Each step is a short local transaction.
+cost: Half-done states show | And every step needs an undo that is safe to repeat.
+nums: Orchestration: one coordinator runs the steps | Choreography: each service reacts to the others' events
+trap: The undo can fail too. Retry it, make it safe to repeat, and have a person look at the ones that still fail.
+say: "Charge, reserve, ship, as a saga. If shipping fails I release the stock and refund, in that order."
+also: two-phase-commit, durable-execution, idempotency
+map: saga 0 1 Coordinator | pay 1.7 0 Payments | stock 1.7 1 Inventory | ship 1.7 2 Shipping
+links: saga>pay saga>stock saga>ship
+parts: log Saved progress; undo Undo list
+pick: failsAt=nothing,charge card,reserve item,ship order
+in: failsAt="nothing" => ["charge card","reserve item","ship order"]
+in: failsAt="ship order" => ["charge card","reserve item","release item","refund card"]
+in: failsAt="reserve item" => ["charge card","refund card"]
+labels: All steps work | Shipping fails | Out of stock
+view: arch(T,{gx:165,s:id=>T.sv[id]||''}), log&&items('log',log,{c:v=>/^(refund|release|cancel)/.test(v)?'bad':'ok'}), undo&&items('undo',undo,{t:u=>u.undo,note:'last one runs first'})
+setup: T.sv={};const svc={'charge card':'pay','reserve item':'stock','ship order':'ship'};
+call: placeOrder(failsAt)
+code:
+interface Step { name: string; undo: string }
+
+function placeOrder(failsAt: string): string[] {
+  const steps: Step[] = [
+    { name: 'charge card', undo: 'refund card' },
+    { name: 'reserve item', undo: 'release item' },
+    { name: 'ship order', undo: 'cancel shipment' },
+  ];
+  const log: string[] = [];  // saved after every step
+  const undo: Step[] = [];
+  for (const step of steps) {
+    if (step.name === failsAt) {   //! if(step.name===failsAt)T.sv[svc[step.name]]='failed';   //@ [saga${step.name===failsAt?'!':'>'}${svc[step.name]}:${step.name}] ${step.name===failsAt?'"'+step.name+'" fails. '+undo.length+' finished step(s) must be undone.':'Run "'+step.name+'".'}
+      while (undo.length > 0) {
+        const last = undo.pop()!;
+        log.push(last.undo);   //! T.sv[svc[last.name]]=last.undo.split(' ')[0]+(last.undo[0]==='c'?'led':last.undo.startsWith('ref')?'ed':'d');   //@ [saga>${svc[last.name]}:${last.undo}] Undo "${last.name}" with "${last.undo}". Newest first.
+      }
+      return log;   //< Back to a clean state. The customer was never left paying for nothing.
+    }
+    log.push(step.name);
+    undo.push(step);   //! T.sv[svc[step.name]]='done';   //@ It is committed. Save the progress, and remember how to undo it.
+  }
+  return log;   //< All steps are done, so no undo is needed.
+}
+=== durable-execution | Queues and workflows | Durable execution: replay after a crash
+naive: Save a status column after every step and write your own code to find stuck orders, claim them and restart them.
+idea: The engine saves the result of every step in a history. If the server dies, another one runs your workflow function again from the top. Each step that is already in the history returns its saved result instead of running. The function quickly gets back to where it was, then carries on for real.
+use: Long processes with many steps, waits and retries | Waiting days for a person or a webhook
+gain: Crashes become invisible | You write ordinary code, and the engine remembers where it was.
+cost: Another system to run | Plus a rule: the workflow code must do the same thing every time.
+nums: Temporal: code that is replayed | AWS Step Functions: a state machine, up to 1 year, 256 KB between steps
+trap: No random numbers, clocks or network calls in the workflow function itself. Replay would take a different path. Put them inside steps.
+say: "Temporal for the order flow. Each step is idempotent, because a crash can leave the engine unsure whether it finished."
+also: saga, idempotency, job-queue
+map: w1 0 0 Server_A | engine 1.4 0.5 History db | w2 0 1 Server_B
+links: w1>engine w2>engine
+vars: run name
+parts: history History; ran Times each step really ran
+in: steps=["charge","reserve","ship","email"]; crashBefore="ship" => {"charge":1,"reserve":1,"ship":1,"email":1}
+in: steps=["charge","reserve","ship"]; crashBefore="none" => {"charge":1,"reserve":1,"ship":1}
+labels: Crash before shipping | No crash
+check: steps.length>=1&&steps.length<=6&&steps.every(s=>/^[a-z]{1,8}$/.test(s))&&new Set(steps).size===steps.length || 'Use 1 to 6 different step names, lower-case letters'
+view: arch(T,{gx:170,s:id=>id==='engine'?history?.length+' saved':''}), items('workflow',steps,{c:v=>v===name?'on':history?.includes(v)?'ok':'',note:'runs from the top each time'}), history&&items('history',history,{c:()=>'ok'}), ran&&kv('ran',ran,{hot:name})
+call: runWorkflow(steps, crashBefore)
+code:
+function runWorkflow(steps: string[], crashBefore: string): Record<string, number> {
+  const history: string[] = [];              // survives a crash
+  const ran: Record<string, number> = {};    // real side effects
+  for (let run = 1; ; run++) {   //! const w='w'+Math.min(run,2);   //@ ${run===1?'Server A starts the workflow.':'Server B picks the workflow up and runs the same function from the top.'}
+    let crashed = false;
+    let position = 0; // where we are in the history
+    for (const name of steps) {
+      if (position < history.length) {
+        position++;   //@ [engine>${w}:${name}: saved result] "${name}" is already in the history. Return the saved result without running it.
+        continue;
+      }
+      if (name === crashBefore && run === 1) {
+        crashed = true;   //! T.down=['w1'];   //@ Server A dies just before "${name}". Its memory is gone. The history is not.
+        break;
+      }
+      ran[name] = (ran[name] ?? 0) + 1;
+      history.push(name);
+      position++;   //@ [${w}>engine:${name}: done] Really run "${name}", then save its result.
+    }
+    if (!crashed) return ran;   //! if(crashed)continue;   //< Finished. Every step really ran once, although the function ran ${run===1?'once':run+' times'}.
+  }
+}

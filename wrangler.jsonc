@@ -1,0 +1,10 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "system-design-visualizer",
+  "compatibility_date": "2026-12-30",
+  // Generates public/topics.js when wrangler runs on your machine.
+  // Cloudflare's Git builds ignore this: set their Build command to "npm run build".
+  "build": { "command": "npm run build" },
+  // Static files only: there is no Worker script to run or pay for.
+  "assets": { "directory": "./public" }
+}

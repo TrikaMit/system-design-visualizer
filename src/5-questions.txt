@@ -1,0 +1,364 @@
+=== bitly | Design questions | Bit.ly: a URL shortener
+topics: cache-aside, btree-index, cdn, replication
+must: Shorten a long URL | Open a short link and be redirected | No two long URLs share a code | Redirect in under 100 ms, with far more reads than writes
+naive: Hash the long URL and keep the first six characters. Two URLs can give the same six, so every insert needs a check and maybe a retry.
+idea: One shared counter hands out numbers, and each number is written in base 62 (0-9, A-Z, a-z) to make a short code. A counter never repeats, so there is nothing to check. Redirects are nearly all of the traffic, so they are served from a cache, and the database only sees the misses.
+use: Any design with many reads of data that never changes | Practising the counter against hash trade-off
+gain: Unique codes, fast redirects | No collisions to handle, and most redirects never reach the database.
+cost: One shared counter | It must be atomic and highly available. The codes are also guessable.
+nums: 6 characters of base 62 = 56.8 billion codes | 1 billion in base 62 is 15ftgG | 1 billion rows at 500 bytes = 500 GB, which fits on one server | 100M users × 5 redirects a day is about 5,800 per second on average
+trap: Return 302, not 301. A 301 tells browsers to remember the redirect, so later clicks never reach you, and you can neither count nor change them.
+say: "The counter lives in Redis because INCR is atomic. Each write server can take 1,000 numbers at a time, so the counter is not called for every link."
+dive: How do you keep codes unique? :: A counter in base 62. The alternative is a hash plus a unique constraint and a few retries. | How do you make redirects fast? :: The code is the primary key, so it is indexed. Then a Redis cache, then redirects at the CDN edge. | What if the counter server dies? :: Run it with a replica and automatic failover. If a block of numbers is lost, some codes are skipped, which does no harm. | Codes are easy to guess. Does it matter? :: The links are public anyway. If it matters, scramble the number with a reversible function before encoding it.
+map: user 0 1 Browser user | write 1.2 0 Write_API | read 1.2 2 Read_API | counter 2.5 0 Counter cache | db 2.5 1 Postgres db | cache 2.5 2 Cache cache
+links: user>write user>read write>counter write>db read>cache read>db
+vars: id code
+parts: db Postgres; cache Redis cache
+in: steps=["shorten news.com/a","shorten shop.com/b","open 15ftgG","open 15ftgG","open zzz"] => ["15ftgG","15ftgH","302 news.com/a","302 news.com/a","404"]
+in: steps=["shorten a.com","open 15ftgG"] => ["15ftgG","302 a.com"]
+labels: Two links, three clicks | One link
+check: opsOk(steps,/^(shorten [\w./:-]{3,24}|open \w{1,8})$/,8) || 'Write "shorten news.com/a" or "open 15ftgG"'
+view: ops(steps,T), arch(T,{gx:120,s:id=>id==='counter'?counter:''}), db&&kv('db',db,{hot:code}), cache&&kv('cache',cache,{hot:code})
+call: run(steps)
+code:
+const DIGITS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+
+function base62(id: number): string {
+  let code = '';
+  for (; id > 0; id = Math.floor(id / 62)) code = DIGITS[id % 62] + code;
+  return code;
+}
+
+function run(steps: string[]): string[] {
+  let counter = 999_999_999; // in Redis
+  const db: Record<string, string> = {};
+  const cache: Record<string, string> = {};
+  return steps.map((step, n) => {   //! T.i=n;
+    const [action, value] = step.split(' ');
+    if (action === 'shorten') {
+      const id = ++counter;   //@ [user>write:POST ${value}; write>counter:INCR; counter>write:${id}] The counter gives out a number that nobody else will ever get.
+      const code = base62(id);   //@ ${id} in base 62 is ${code}. No need to check whether it is taken.
+      db[code] = value;   //@ [write>db:insert; write>user:201 ${code}] Save the pair, with the code as the primary key.
+      return code;
+    }
+    const code = value;
+    if (cache[code]) {
+      return '302 ' + cache[code];   //< [user>read:GET /${code}; read>cache:get; read>user:302] Cache hit. Redirect at once, without the database.
+    }
+    const url = db[code];   //@ [user>read:GET /${code}; read>cache:miss; read>db:select] Not in the cache. Look it up by primary key.
+    if (!url) return '404';   //< ${url?'Found '+url+'.':'No such code. Answer 404.'}
+    cache[code] = url;   //@ [read>cache:set ${code}; read>user:302 ${url}] Cache it. The link never changes, so it can stay for a long time.
+    return '302 ' + url;
+  });
+}
+=== dropbox | Design questions | Dropbox: file storage and sync
+topics: presigned-upload, multipart-upload, client-push, cdn
+must: Upload and download files up to 50 GB | Share files with other people | Changes appear on all your devices | Uploads can resume, and availability matters more than consistency
+naive: Upload the whole file again after every edit. A one-word change in a 5 GB file costs 5 GB.
+idea: Cut the file into chunks and give each one a fingerprint, which is a hash of its content. After an edit, upload only the chunks whose fingerprint is new. Where you cut matters: with fixed sizes, one inserted letter shifts every later chunk. If the content itself decides where to cut, only the chunk around the edit changes.
+use: File sync and backup | Any large file that changes a little at a time
+gain: Send only what changed | Less to upload, and identical chunks are stored once.
+cost: More work on the device | Hashing, a chunk list per file, and conflicts between devices.
+nums: 50 GB at 100 Mbps takes about 1.1 hours | Chunks are usually 5 to 10 MB | An API gateway may refuse bodies over 10 MB, so upload straight to storage
+trap: Fixed-size chunks are fine for resuming an upload, but poor for syncing edits. They are two different jobs.
+say: "The browser uploads chunks straight to S3 with presigned URLs, and my database holds only the file's chunk list."
+dive: How do you support 50 GB files? :: Multipart upload. Each part has its own presigned URL, and the client asks which parts are already stored. | How do other devices find out? :: The server pushes "file changed" over SSE or a WebSocket. Each device also polls every few minutes in case a message was lost. | How are downloads fast? :: Signed CDN links, so files come from a nearby edge. | Two devices edit the same file. What happens? :: Last write wins is the simplest. Keeping both copies is safer for users.
+map: laptop 0 0 Laptop user | api 1.35 0 File_API | db 2.6 0 Metadata db | s3 1.35 1 S3 db | phone 0 1 Phone user
+links: laptop>api api>db laptop>s3 api>phone phone>s3
+vars: piece print
+parts: stored Chunks in S3; pieces Chunks of the edited file
+helpers: hash
+pick: cut=every 6 letters,where the content says
+in: cut="every 6 letters"; before="milk eggs bread rice tea"; after="oat milk eggs bread rice tea" => [5,5]
+in: cut="where the content says"; before="milk eggs bread rice tea"; after="oat milk eggs bread rice tea" => [6,1]
+labels: Fixed chunks | Content-defined chunks
+check: [before,after].every(s=>s.length>=1&&s.length<=40) || 'Use 1 to 40 characters'
+view: arch(T,{gx:138,s:id=>id==='s3'?(stored?stored.size:0)+' chunks':''}), T.old&&items('file before',T.old,{c:v=>pieces&&pieces.includes(v)?'ok':'dim',t:v=>v.replace(/ /g,'␣')}), pieces&&items('pieces',pieces,{c:v=>v===piece?'on':T.up.includes(v)?'bad':T.seen.includes(v)?'ok':'',t:v=>v.replace(/ /g,'␣'),note:'green is already stored'})
+setup: T.up=[];T.seen=[];
+call: sync(cut, before, after)
+code:
+function chunks(text: string, cut: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  for (let i = 1; i <= text.length; i++) {
+    const here = cut === 'every 6 letters'
+      ? i - start === 6
+      : text[i - 1] === ' '; // real systems cut where a rolling hash matches
+    if (here || i === text.length) {
+      out.push(text.slice(start, i));
+      start = i;
+    }
+  }
+  return out;
+}
+
+function sync(cut: string, before: string, after: string): [number, number] {
+  const stored = new Set(chunks(before, cut).map(c => hash(c)));   //! T.old=chunks(before,cut);   //@ The first version is already in S3, as ${stored.size} chunks. S3 knows each one by its fingerprint.
+  const pieces = chunks(after, cut);   //@ The file changes on the laptop: a few letters are added at the front. Cut the new version into ${pieces.length} chunks.
+  let uploaded = 0;
+  for (const piece of pieces) {
+    const print = hash(piece);
+    if (stored.has(print)) {
+      continue;   //! T.seen.push(piece);   //< [laptop>api:have this one?; api>laptop:yes] The fingerprint of "${piece}" is already known. Skip it.
+    }
+    stored.add(print);
+    uploaded++;   //! T.up.push(piece);   //@ [laptop>api:have this one?; api>laptop:no, here is a URL; laptop>s3:"${piece}"] "${piece}" is new. Upload it straight to S3.
+  }
+  return [pieces.length, uploaded];   //< [laptop>api:new chunk list; api>db:save list; api>phone:file changed] Uploaded ${uploaded} of ${pieces.length} chunks. The phone is told, and downloads only what it is missing.
+}
+=== ticketmaster | Design questions | Ticketmaster: booking a seat
+topics: distributed-lock, conditional-write, idempotency, inverted-index, cache-aside
+must: View events | Search events | Book a seat, and never sell it twice | Consistency for booking, availability for browsing | Cope with 10 million people on one event
+naive: Mark the seat as sold when the payment succeeds. People then type in their card details only to learn that the seat has gone.
+idea: Choosing a seat puts a ten-minute hold on it in Redis, which clears itself if the buyer leaves. Payment happens during the hold. When Stripe confirms, the database makes the final check and marks the seat as sold. The hold is for a good experience, and the database is what guarantees one owner.
+use: Seats, hotel rooms, flash sales, driver offers | Any design with a short reservation before payment
+gain: No wasted checkouts | Whoever is on the payment page has the seat to themselves.
+cost: Two places know about seats | The seat map must combine sold seats from the database with held seats from Redis.
+nums: Hold: 10 minutes | Reads outnumber bookings by about 100 to 1 | Search target: under 500 ms
+trap: The hold can run out while the payment is going through. Then someone else may have the seat, so the final database check must be able to refuse, and you refund.
+say: "Redis gives a good experience, Postgres gives correctness. If Redis goes down, we lose holds, but we still never sell a seat twice."
+dive: How do you handle 10 million people at once? :: A virtual waiting room in front of the event page lets people in at a rate that booking can handle. | How is the seat map kept fresh? :: Server-sent events push changes. | How is search fast? :: Elasticsearch with an inverted index, fed from Postgres by change data capture. | What if Stripe calls the webhook twice? :: Use the booking id as an idempotency key, and check the status before changing anything.
+map: user 0 1 Buyers user | api 1.25 1 Booking_API | redis 2.6 0 Redis_holds cache | db 2.6 1 Postgres db | stripe 2.6 2 Stripe out
+links: user>api api>redis api>db api>stripe
+vars: now
+parts: holds Holds in Redis; seats Seats in Postgres
+in: steps=["hold ana A1","hold ben A1","pay ana A1","hold ben A1"] => ["held","taken","sold","taken"]
+in: steps=["hold ana A1","wait 11","hold ben A1","pay ana A1","pay ben A1"] => ["held","11 min","held","refunded","sold"]
+labels: A normal sale | The hold runs out
+check: opsOk(steps,/^((hold|pay) (ana|ben|cat) A[1-3]|wait \d{1,2})$/,9) || 'Write "hold ana A1", "pay ana A1" or "wait 11". Seats are A1 to A3'
+view: ops(steps,T), arch(T,{gx:128,s:id=>id==='api'?'minute '+(now||0):''}), holds&&kv('holds',holds,{t:h=>h.who+' until '+h.until,hot:T.seat}), seats&&kv('seats',seats,{t:v=>v||'available',c:(k,v)=>v?'ok':'',hot:T.seat})
+call: run(steps)
+code:
+function run(steps: string[]): string[] {
+  const holds: Record<string, { who: string; until: number }> = {}; // Redis
+  const seats: Record<string, string> = { A1: '', A2: '', A3: '' };  // Postgres: owner
+  let now = 0; // minutes
+  return steps.map((step, n) => {   //! T.i=n;
+    const [action, who, seat] = step.split(' ');   //! T.seat=seat;
+    if (action === 'wait') {
+      now += Number(who);
+      for (const s in holds) if (holds[s].until <= now) delete holds[s];   //@ It is minute ${now}. Redis has removed any hold whose time is up.
+      return now + ' min';
+    }
+    if (action === 'hold') {
+      if (seats[seat] || holds[seat]) {
+        return 'taken';   //< [user>api:hold ${seat}; api>redis:SET ${seat} NX; api>user:409] ${seat} is already ${seats[seat]?'sold':'held by '+holds[seat].who}. ${who} finds out now, before typing any card details.
+      }
+      holds[seat] = { who, until: now + 10 };   //@ [user>api:hold ${seat}; api>redis:SET ${seat} NX EX 600; api>db:booking, in progress] ${who} has ${seat} until minute ${now+10}. The booking is saved as "in progress".
+      return 'held';
+    }
+    // Stripe says that the card was charged   //@ [user>api:pay; api>stripe:charge; stripe>api:webhook: paid] ${who} pays. Stripe confirms with a webhook.
+    const lost = holds[seat] !== undefined && holds[seat].who !== who;
+    // UPDATE seats SET owner = who WHERE id = seat AND owner IS NULL
+    if (seats[seat] || lost) {
+      return 'refunded';   //< [api>db:0 rows; api>stripe:refund] ${seats[seat]?'The seat already has an owner':'The hold ran out, and '+holds[seat].who+' has it now'}. Refuse the sale and refund ${who}.
+    }
+    seats[seat] = who;
+    delete holds[seat];   //@ [api>db:seat sold, booking confirmed; api>redis:delete hold; api>user:confirmed] One transaction marks the seat as sold and confirms the booking. The hold is no longer needed.
+    return 'sold';
+  });
+}
+=== news-feed | Design questions | News feed: fan-out
+topics: job-queue, hot-keys, pagination, cache-aside, shard-keys
+must: Create posts | Follow people | See a feed of the people you follow, newest first | Feed loads in under 500 ms, and may be up to a minute old
+naive: Build the feed when it is opened: look up everyone you follow, fetch all their posts, and sort. With a thousand follows, that is a thousand lookups per page view.
+idea: When someone posts, a worker copies the post's id into each follower's ready-made feed (fan-out on write). Opening the feed is then one lookup. For accounts with millions of followers, that would be millions of writes per post, so those posts are skipped and mixed in when the feed is read (fan-out on read).
+use: Feeds, timelines and notifications | Anything where one write reaches many readers
+gain: Feed is one lookup | Plus a small merge for the few huge accounts you follow.
+cost: Copies, and two code paths | Storage per user, a short delay, and a merge at read time.
+nums: 200 post ids × 10 bytes = 2 KB per user | × 2 billion users = 4 TB | Users mostly read the first few posts
+trap: Choose per author, not per system. "Fan-out on write" alone fails on celebrities, and "fan-out on read" alone is slow for everyone.
+say: "Fan-out on write for normal accounts, fan-out on read for celebrities, merged by time when the feed is opened."
+dive: How is one viral post served? :: Copy it to every cache node instead of keeping it on one shard, so that all of them share the reads. | What if a feed worker crashes halfway? :: The queue delivers the job again. Adding the same post id twice must change nothing. | How do you page through the feed? :: A cursor made of (created_at, post_id). | What about people who never log in? :: Do not build their feeds. Build one when they come back.
+map: author 0 0 Authors user | posts 1.25 0 Post_API | db 2.5 0 Posts db | queue 1.25 1 Queue queue | worker 2.5 1 Feed_worker | feeds 2.5 2 Feeds cache | read 1.25 2 Feed_API | reader 0 2 Reader user
+links: author>posts posts>db posts>queue queue>worker worker>feeds reader>read read>feeds read>db
+vars: writes
+parts: feeds Ready-made feeds; posts Posts
+in: steps=["post ana p1","post star p2","post ben p3","read zoe","read max"]; limit=3 => ["2 writes","0 writes","1 writes","p3 p2 p1","p2 p1"]
+in: steps=["post star p1","read zoe"]; limit=99 => ["5 writes","p1"]
+labels: Hybrid | Fan-out on write for everyone
+check: opsOk(steps,/^(post (ana|ben|star) \w{1,4}|read (zoe|max|kim))$/,9)&&int(limit,1,99) || 'Write "post ana p1" (ana, ben, star) or "read zoe" (zoe, max, kim)'
+view: ops(steps,T), arch(T,{gx:122}), feeds&&kv('feeds',feeds,{t:v=>v.join(' ')||'empty',hot:T.who}), posts&&items('posts',posts,{t:p=>p.id+' by '+p.author,c:p=>T.star&&p.author==='star'?'on':''}), kv('feed writes',{total:T.total||0})
+call: run(steps, limit)
+code:
+function run(steps: string[], limit: number): string[] {
+  const followers: Record<string, string[]> = {
+    ana: ['zoe', 'max'], ben: ['zoe'], star: ['zoe', 'max', 'kim', 'lea', 'tom'],
+  };
+  const isBig = (author: string) => followers[author].length >= limit;
+  const posts: { id: string; author: string; time: number }[] = [];
+  const feeds: Record<string, string[]> = { zoe: [], max: [], kim: [], lea: [], tom: [] };
+
+  return steps.map((step, time) => {   //! T.i=time;T.who=undefined;T.star=0;
+    const [action, who, id] = step.split(' ');
+    if (action === 'post') {
+      posts.push({ id, author: who, time });   //@ [author>posts:${id}; posts>db:insert ${id}; posts>queue:${id} by ${who}] Save the post, queue a small job, and answer ${who} at once.
+      if (isBig(who)) {
+        return '0 writes';   //< [queue>worker:${id}] ${who} has ${followers[who].length} followers, which is at or above the limit of ${limit}. Skip the copying. Readers will fetch this one themselves.
+      }
+      for (const reader of followers[who]) {
+        feeds[reader].unshift(id);   //! T.total=(T.total||0)+1;T.who=reader;   //@ [queue>worker:${id}; worker>feeds:${reader} + ${id}] Put ${id} at the front of ${reader}'s feed.
+      }
+      return followers[who].length + ' writes';
+    }
+    const ready = feeds[who];   //! T.who=who;   //@ [reader>read:GET /feed; read>feeds:${who}] One lookup gives the ready-made part: ${ready.join(', ')||'nothing yet'}.
+    const extra = posts.filter(p => isBig(p.author) && followers[p.author].includes(who));   //! T.star=1;   //@ [read>db] Then fetch recent posts by the big accounts that ${who} follows: ${extra.map(p=>p.id).join(', ')||'none'}.
+    const merged = posts.filter(p => ready.includes(p.id) || extra.includes(p));
+    merged.sort((a, b) => b.time - a.time);
+    return merged.map(p => p.id).join(' ');   //< [read>reader:${merged.map(p=>p.id).join(' ')}] Merge the two lists by time and send the newest first.
+  });
+}
+=== whatsapp | Design questions | WhatsApp: delivering messages
+topics: pubsub-routing, ws-heartbeat, l4-l7, presigned-upload
+must: Group chats of up to 100 people | Send and receive messages in under 500 ms | Get messages that were sent while offline, for up to 30 days | Never lose a message
+naive: Send the message straight to the other person's socket. If they are offline, or connected to a different server, it is lost.
+idea: Save first, deliver second. Each message is written to an inbox for every device that must get it, and only then published. Pub/sub finds the server that holds the recipient's socket. The inbox entry is deleted only when the device confirms. A device that was offline reads its inbox when it reconnects.
+use: Chat, notifications and live updates that must not be lost
+gain: Fast, and nothing is lost | Pub/sub gives the speed, the inbox gives the guarantee.
+cost: More writes per message | One for the message and one per recipient device.
+nums: 200M daily users × 20 messages = 4 billion a day, about 46K per second | One message plus one inbox entry: about 93K writes per second | 1 to 2 million connections per chat server
+trap: Do not publish before you save. If the server dies between the two, the message exists nowhere.
+say: "Redis Pub/Sub is at most once. The inbox table in DynamoDB makes it at least once, and message ids let the phone drop repeats."
+dive: How do you find the recipient's server? :: Every chat server subscribes to a channel for each connected user. Publish to the user, not to the server. | How do you notice a dead connection? :: Heartbeats every 10 to 30 seconds, with the latest message number in the ping. | What about several devices? :: One inbox per device, so the phone confirming does not clear the laptop's copy. | How do you send photos? :: Presigned upload to S3, then send only the link in the message.
+map: ana 0 0 Ana user | s1 1.2 0 Server_1 | db 2.5 0 Inbox db | redis 1.2 1 Pub/Sub cache | s2 1.2 2 Server_2 | ben 0 2 Ben user
+links: ana>s1 s1>db s1>redis redis>s2 s2>ben s2>db
+vars: online
+parts: inbox Ben's inbox; phone Ben's phone shows
+in: steps=["send hi","ben offline","send dinner?","send at 7","ben online"] => ["delivered","off","stored","stored","2 from inbox"]
+in: steps=["send hi","send hello"] => ["delivered","delivered"]
+labels: Ben goes offline | Both online
+check: opsOk(steps,/^(send [\w ?!.,']{1,14}|ben (offline|online))$/,9) || 'Write "send hi", "ben offline" or "ben online"'
+view: ops(steps,T), arch(T,{gx:150,s:id=>id==='ben'?(online===false?'offline':'online'):''}), inbox&&items('inbox',inbox,{t:m=>m.id+': '+m.text}), phone&&items('phone',phone,{c:()=>'ok'})
+call: run(steps)
+code:
+function run(steps: string[]): string[] {
+  let online = true, nextId = 1;
+  let inbox: { id: number; text: string }[] = []; // Ben's device, in DynamoDB
+  const phone: string[] = [];
+  return steps.map((step, n) => {   //! T.i=n;
+    if (step === 'ben offline') {
+      online = false;   //@ Ben's phone loses its connection. Server 2 stops listening on Ben's channel.
+      return 'off';
+    }
+    if (step === 'ben online') {
+      online = true;
+      const waiting = inbox;   //@ [ben>s2:connect; s2>redis:subscribe ben; s2>db:read inbox] Ben reconnects. Server 2 subscribes to his channel again and reads his inbox: ${waiting.length} waiting.
+      for (const message of waiting) phone.push(message.text);
+      inbox = [];   //@ [db>s2:rows; s2>ben:deliver; ben>s2:ack] Deliver them in order. Each one is deleted once the phone confirms it.
+      return waiting.length + ' from inbox';
+    }
+    const text = step.slice(5);
+    const message = { id: nextId++, text };
+    inbox.push(message);   //@ [ana>s1:${text}; s1>db:save ${message.id}] Save the message to Ben's inbox before anything else. Now it cannot be lost.
+    // tell Ana   //@ [s1>ana:sent] Ana sees one tick: the server has it.
+    if (!online) {
+      return 'stored';   //< [s1>redis:publish to ben] Publish it. Nobody is listening for Ben, so pub/sub drops it. The inbox still has it.
+    }
+    phone.push(text);   //@ [s1>redis:publish to ben; redis>s2:${text}; s2>ben:${text}] Server 2 is listening for Ben, so the message reaches his phone.
+    inbox = inbox.filter(m => m.id !== message.id);   //@ [ben>s2:ack ${message.id}; s2>db:delete ${message.id}] The phone confirms. Only now is the inbox entry deleted.
+    return 'delivered';
+  });
+}
+=== leetcode | Design questions | LeetCode: running code and a live leaderboard
+topics: job-queue, client-push, queue-bursts, cache-aside
+must: List and view problems | Submit code and get a result within 5 seconds | Live leaderboard for a contest of 100,000 people | A bad submission must not harm the system
+naive: Run the submitted code inside the API server. An endless loop stops the server, and hostile code can read everything on it.
+idea: The API puts the submission on a queue. A worker runs it in a locked-down container with no network, limited memory and a time limit. The browser asks for the result every second. For the leaderboard, a Redis sorted set keeps everyone in order all the time, so the top 10 is one quick read instead of a big query.
+use: Running untrusted code | Rankings that change all the time
+gain: Isolated and scalable | Add workers for a contest, and one bad submission harms nobody.
+cost: Results are not instant | The browser has to poll, and you have sandboxes to look after.
+nums: 10,000 submissions × 100 tests × 100 ms = 100,000 seconds of CPU | To finish that in one minute takes about 1,670 cores | Polling a leaderboard every 5 s is fine
+trap: A container shares the host's kernel, so it is not a perfect wall. Drop privileges, block system calls, and use small virtual machines if the risk is high.
+say: "Submissions go through a queue to sandboxed workers. The leaderboard is a Redis sorted set that I update when a submission passes."
+dive: How do you break ties by time? :: Build one score from both: problems solved × 1,000,000 minus the time in seconds. | Why polling and not WebSockets? :: A few seconds of delay is fine here, and polling needs no open connections. | Is a queue overkill? :: At this size it might be. It pays off through retries: if a worker dies, the submission is not lost. | How do you test many languages? :: Store the tests once as JSON, and write a small harness per language that turns them into real objects.
+map: user 0 0.5 Browser user | api 1.2 0.5 API | queue 1.2 1.5 Queue queue | box 2.5 1.5 Sandbox | db 2.5 0.5 Results db | redis 1.2 -0.35 Leaderboard cache
+links: user>api api>queue queue>box box>db box>redis api>redis api>db
+vars: second
+parts: solved Problems solved; board Leaderboard
+in: steps=["ana p1 passes","ben p1 loops","ben p1 passes","ana p2 fails","ben p2 passes"] => ["accepted","time limit","accepted","wrong answer","accepted","1. ben 2","2. ana 1"]
+in: steps=["ana p1 passes","ben p1 passes"] => ["accepted","accepted","1. ana 1","2. ben 1"]
+labels: Ben catches up | A tie, broken by time
+check: opsOk(steps,/^(ana|ben|cat) p[1-4] (passes|fails|loops)$/,9) || 'Write "ana p1 passes", with passes, fails or loops'
+view: ops(steps,T), arch({...T,map:T.map.map(m=>[m[0],m[1],m[2]+.35,m[3],m[4]])},{gx:140,s:id=>id==='box'?T.box||'':''}), board&&tbl('board',[['rank','rank'],['who','user'],['n','solved'],['score','score']],[...board].sort((a,b)=>b[1]-a[1]).map(([who,score],i)=>({rank:i+1,who,n:solved?.[who]?.size,score})),{c:r=>r.who===T.who?'on':''})
+call: contest(steps)
+code:
+function contest(steps: string[]): string[] {
+  const solved: Record<string, Set<string>> = {};
+  const board = new Map<string, number>(); // Redis sorted set: user to score
+  const verdicts = steps.map((step, n) => {   //! T.i=n;
+    const [who, problem, code] = step.split(' ');   //! T.who=who;T.box='';
+    const second = (n + 1) * 60;   //@ [user>api:submit ${problem}; api>queue:job; api>user:202 job id] The API queues ${who}'s code and answers at once with a job id. The browser will ask for the result every second.
+    if (code === 'loops') {
+      return 'time limit';   //! T.box='killed';   //< [queue>box:run; box>db:time limit] The code never stops. The sandbox kills it at the time limit, and nothing else on the machine is affected.
+    }
+    if (code === 'fails') {
+      return 'wrong answer';   //! T.box='test failed';   //< [queue>box:run; box>db:wrong answer] It runs, but one test gives the wrong output.
+    }
+    // passed every test   //! T.box='all passed';   //@ [queue>box:run; box>db:accepted] All tests pass. The result is saved.
+    solved[who] = (solved[who] ?? new Set()).add(problem);
+    const score = solved[who].size * 1_000_000 - second; // more solved first, then faster
+    board.set(who, score); // ZADD   //@ [box>redis:ZADD] Set ${who}'s score to ${score}. Redis keeps the set in order, so there is nothing to sort later.
+    return 'accepted';
+  });
+  const top = [...board].sort((a, b) => b[1] - a[1]); // ZRANGE … REV   //! T.who=undefined;T.i=steps.length;   //@ [user>api:GET /leaderboard; api>redis:ZRANGE 0 9 REV] The leaderboard is one read from Redis. The database is not involved.
+  return [...verdicts, ...top.map(([who], i) => `${i + 1}. ${who} ${solved[who].size}`)];
+}
+=== rate-limiter | Design questions | Distributed rate limiter
+topics: token-bucket, fixed-window, sliding-window, circuit-breaker, consistent-hashing
+must: Identify clients by user, IP address or API key | Limit requests by rules that can change | Answer 429 with helpful headers | Add under 5 ms, at 1 million requests per second
+naive: Count in each gateway's own memory. With ten gateways, a client can get up to ten times the limit.
+idea: Put the check in the API gateway, so that refused requests never reach your services. Keep every client's bucket in Redis, where all the gateways can see it. The check reads the bucket and writes it back, so it must run as one script inside Redis. Otherwise two gateways can both take the last token.
+use: Public APIs, login pages and expensive endpoints | Any counter shared by several servers
+gain: One limit everywhere | It does not matter which gateway a request arrives at.
+cost: Redis is in every request | It adds a network hop, and you must decide what happens when it is down.
+nums: 1M requests per second at about 100K checks per Redis shard = 10 shards | Reuse connections: opening one costs far more than the check
+trap: MULTI and EXEC alone do not fix the race, because the read happens before them. The whole decision has to run in one Lua script.
+say: "Token bucket in a Lua script, sharded by user id. If Redis is down, a circuit breaker switches each gateway to a small local limit."
+dive: How do you reach 1 million per second? :: Shard the buckets by client id over about 10 Redis nodes. | Fail open or fail closed? :: Open keeps the API up but unprotected. Closed is safer for payments, or when the traffic spike is itself the problem. A small local limit is a good middle way. | How do rules change without a deploy? :: Gateways poll a config store every few seconds, or get changes pushed to them. | What about one client that hits a single shard too hard? :: Block repeat offenders early at the edge, and offer real heavy users batching or a higher plan.
+map: user 0 1 Client user | a 1.2 0 Gateway_A | b 1.2 2 Gateway_B | redis 2.4 1 Redis cache | app 3.5 1 Services
+links: user>a user>b a>redis b>redis a>app b>app
+vars: tokens
+parts: answers Answers
+pick: check=read then write,Lua script; redis=up,down; ifDown=allow all,refuse all,local limit
+in: check="read then write"; redis="up"; ifDown="local limit" => [200,200]
+in: check="Lua script"; redis="up"; ifDown="local limit" => [200,429]
+in: check="Lua script"; redis="down"; ifDown="local limit" => ["200 (local)","200 (local)"]
+labels: Race for the last token | One atomic script | Redis is down
+view: arch(T,{gx:112,s:id=>id==='redis'&&redis==='up'&&tokens!==undefined?tokens+' tokens':''}), panel('bucket','<div class="pips">'+[0,1,2].map(i=>'<i class="'+(i<(tokens??1)?'full':'')+'"></i>').join('')+'</div>',(tokens??1)+' of 3 tokens left'), answers&&items('answers',answers,{c:v=>String(v).startsWith('200')?'ok':'bad'})
+call: twoRequests(check, redis, ifDown)
+code:
+function twoRequests(check: string, redis: string, ifDown: string): (number | string)[] {
+  let tokens = 1; // one token left for this client
+  const answers: (number | string)[] = [];
+
+  if (redis === 'down') {   //! if(redis==='down')T.down=['redis'];   //@ [user>a:request 1; user>b:request 2] The same client sends two requests at the same moment. They land on different gateways.
+    for (const gateway of ['a', 'b']) {   //@ [${gateway}!redis:timeout] Gateway ${gateway.toUpperCase()} cannot reach Redis. After a few failures its circuit breaker opens, and it stops trying for a while.
+      if (ifDown === 'allow all') answers.push('200 (open)');
+      if (ifDown === 'refuse all') answers.push('503 (closed)');
+      if (ifDown === 'local limit') answers.push('200 (local)');   //@ [${gateway}${ifDown==='refuse all'?'>user:503':'>app:request'}] ${ifDown==='allow all'?'Fail open: let it through. The API stays up, with no protection.':ifDown==='refuse all'?'Fail closed: refuse it. Your services are safe, but the API looks down.':'Use a small limit kept in this gateway. Not exact, but there is some protection and the API stays up.'}
+    }
+    return answers;
+  }
+
+  if (check === 'read then write') {
+    const seenByA = tokens;   //@ [a>redis:HMGET; redis>a:${tokens}] Gateway A reads the bucket: ${tokens} token.
+    const seenByB = tokens;   //@ [b>redis:HMGET; redis>b:${tokens}] Gateway B reads it too, before A has written anything back: ${tokens} token.
+    for (const seen of [seenByA, seenByB]) {   //! const g=answers.length?'b':'a';
+      if (seen >= 1) {
+        tokens = seen - 1;
+        answers.push(200);   //@ [${g}>redis:HSET ${tokens}; ${g}>app] Gateway ${g.toUpperCase()} saw a token, writes back ${tokens} and allows the request.
+      } else {
+        answers.push(429);
+      }
+    }
+    return answers;   //< Two requests got through on one token. Under load this happens all the time.
+  }
+
+  for (const gateway of ['a', 'b']) {
+    // EVAL: Redis runs the whole script before it does anything else
+    const allowed = tokens >= 1;
+    if (allowed) tokens--;
+    answers.push(allowed ? 200 : 429);   //@ [${gateway}>redis:run script; redis>${gateway}:${allowed?'allowed':'refused'}; ${gateway}>${allowed?'app:request':'user:429'}] Read, decide and write happen as one step inside Redis. ${allowed?'Gateway '+gateway.toUpperCase()+' gets the token.':'The token is gone, so gateway '+gateway.toUpperCase()+' answers 429 with a Retry-After header.'}
+  }
+  return answers;   //< One token, one request.
+}

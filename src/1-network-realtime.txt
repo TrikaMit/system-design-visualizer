@@ -1,0 +1,449 @@
+=== request-lifecycle | Networking | What happens when you open a page
+naive: Open a new connection for every request. Each one repeats the whole setup before any data moves.
+idea: Most of the wait is round trips, not work. DNS turns the name into an IP address, TCP takes one round trip to connect, and TLS 1.3 takes one more to agree on keys. Only then does the first request leave. Keep-alive reuses the open connection, so later requests skip the setup.
+use: You need to explain where latency comes from | Clients make many small calls to the same host | You are placing servers closer to users
+gain: Skip 2 round trips | Every request after the first saves the TCP and TLS setup.
+cost: State on both sides | Client and server must each remember the open connection, which uses memory and a socket.
+nums: One TCP handshake = 1 round trip | TLS 1.3 adds 1 more, TLS 1.2 adds 2 | Light in fibre makes New York to London at least 56 ms there and back
+trap: The final ACK of the handshake can leave together with the next message, so the handshake costs one round trip, not one and a half.
+say: "At 80 ms per round trip, connection setup alone costs 160 ms, so I would keep connections alive and end TLS close to the user."
+also: cdn, l4-l7, client-push
+actors: client Client | dns DNS | server Server
+vars: ms i connected
+pick: keepAlive=true,false
+in: requests=3; roundTrip=80; keepAlive=true => 420
+in: requests=3; roundTrip=80; keepAlive=false => 740
+labels: Keep-alive | New connection each time
+check: int(requests,1,4)&&int(roundTrip,1,400) || 'Use 1 to 4 requests and a round trip of 1 to 400 ms'
+view: seq(T,{n:9}), row('waiting time',[T.dns||0,T.setup||0,T.data||0],{bars:true,max:480,lab:i=>['DNS','setup','requests'][i],c:i=>['g3','bad','ok'][i],note:'ms'})
+call: openPage(requests, roundTrip, keepAlive)
+code:
+function openPage(requests: number, roundTrip: number, keepAlive: boolean): number {
+  let ms = 20; // DNS lookup, answered by a nearby resolver   //! T.dns=20;T.setup=0;T.data=0;   //@ [client>dns:shop.com?; dns>client:203.0.113.7] DNS turns the name into an IP address. That took 20 ms.
+  let connected = false;
+  for (let i = 1; i <= requests; i++) {
+    if (!connected) {
+      ms += roundTrip;   //! T.setup+=roundTrip;   //@ [client>server:SYN; server>client:SYN-ACK; client>server:ACK] TCP handshake: one round trip before either side may send data. ${ms} ms so far.
+      ms += roundTrip;   //! T.setup+=roundTrip;   //@ [client>server:TLS hello; server>client:certificate, keys] TLS 1.3 handshake: one more round trip to agree on encryption keys. ${ms} ms so far.
+      connected = true;
+    }
+    ms += roundTrip;   //! T.data+=roundTrip;   //@ [client>server:GET ${i}; server>client:200 OK] Request ${i} and its response take one round trip. ${ms} ms so far.
+    if (!keepAlive) {
+      connected = false;   //@ [client>server:FIN; server>client:ACK, FIN; client>server:ACK] No keep-alive: the connection closes, so the next request pays for setup again.
+    }
+  }
+  return ms;   //< ${requests} request(s) took ${ms} ms. ${T.setup} ms of that was connection setup.
+}
+=== packet-hops | Networking | A packet's journey, hop by hop
+naive: Memorise the seven layer names. That does not tell you what changes while a packet moves.
+idea: Each layer wraps the one above it. The IP header (layer 3) names the two ends of the whole trip, so routers read it but leave the addresses alone. The Ethernet header (layer 2) only names the next device on this one local network, so every router removes it and writes a new one.
+use: Explaining layers 2, 3 and 4 with a real request | Understanding how a load balancer takes over an IP address
+gain: Any network can carry it | Routers only need the next hop, not the full route.
+cost: Work at every hop | Each router looks up the next hop and rewrites the layer 2 header.
+nums: Layer 4 = ports, TCP or UDP | Layer 3 = IP addresses, routers | Layer 2 = MAC addresses, switches
+trap: "IP stays the same end to end" has one everyday exception. A home router using NAT replaces your private source IP and port with its own public ones. The destination stays the same.
+say: "IP addresses identify the two ends of the trip. MAC addresses identify the two ends of one hop."
+also: vip-failover, l4-l7, tcp-windows
+vars: hop
+parts: packet Packet headers
+in: path=["laptop","router1","router2","stripe"] => ["router1","router2","stripe"]
+in: path=["pod","gateway","db"] => ["gateway","db"]
+labels: Laptop to Stripe | Two hops
+check: path.length>=2&&path.length<=6&&path.every(p=>/^[a-z0-9]{1,9}$/.test(p))&&new Set(path).size===path.length || 'Use 2 to 6 different names, lower-case letters and digits, up to 9 characters'
+setup: T.map=path.map((p,i)=>['n'+i,i%3,Math.floor(i/3),p,i===0?'user':'']);T.links=path.slice(1).map((_,i)=>'n'+i+'>n'+(i+1));
+view: arch(T), packet&&tbl('packet',[['l','layer'],['k','field'],['v','value']],[{l:4,k:'ports',v:packet.ports},{l:3,k:'source IP',v:packet.srcIp},{l:3,k:'destination IP',v:packet.dstIp},{l:2,k:'source MAC',v:packet.srcMac},{l:2,k:'destination MAC',v:packet.dstMac}],{c:r=>r.l===2?(T.wrote?'on':'win'):r.l===3?'ok':''})
+call: deliver(path)
+code:
+interface Packet { ports: string; srcIp: string; dstIp: string; srcMac: string; dstMac: string }
+
+function deliver(path: string[]): string[] {
+  const seen: string[] = [];
+  const packet: Packet = {
+    ports: '51000 to 443',              // layer 4
+    srcIp: 'ip of ' + path[0],          // layer 3
+    dstIp: 'ip of ' + path[path.length - 1],
+    srcMac: '', dstMac: '',             // layer 2, filled in at each hop
+  };   //@ Layer 4 adds the ports and layer 3 adds both IP addresses. Layer 2 is still empty.
+  for (let hop = 0; hop < path.length - 1; hop++) {
+    packet.srcMac = 'mac of ' + path[hop];
+    packet.dstMac = 'mac of ' + path[hop + 1]; // found with ARP   //! T.wrote=1;   //@ ${path[hop]} writes a new layer 2 header, addressed to the next device: ${path[hop+1]}.
+    seen.push(path[hop + 1]);   //! T.wrote=0;   //@ [n${hop}>n${hop+1}:hop ${hop+1}] The packet crosses this network. ${hop+1<path.length-1 ? path[hop+1]+' reads the destination IP, sees the packet is not for itself, and strips layer 2.' : 'It has reached the destination IP.'}
+  }
+  return seen;   //< The MAC addresses changed ${path.length-1} time(s). The IP addresses never did.
+}
+=== tcp-windows | Networking | Flow control and congestion control
+naive: Send everything at once. Either the receiver's buffer overflows, or a link in between drops packets.
+idea: A TCP sender obeys two limits at once and uses the smaller. The receive window (rwnd) is the receiver saying how much buffer it has left. The congestion window (cwnd) is the sender's own guess at what the network can carry. It doubles each round trip at first, then grows by one, and drops when packets are lost.
+use: Explaining why a new connection starts slowly | Telling a slow receiver apart from a crowded network
+gain: Fast without collapse | The sender finds the available speed without swamping the receiver or the network.
+cost: Slow start | A new connection needs several round trips to reach full speed.
+nums: Flow control protects the receiver (rwnd) | Congestion control protects the network (cwnd)
+trap: Do not swap the two. The receiver announces rwnd in every ACK. Nobody announces cwnd: the sender keeps it to itself.
+say: "Flow control protects the receiver, congestion control protects the path. The sender takes the smaller of the two windows."
+also: request-lifecycle, queue-bursts
+vars: round cwnd rwnd threshold window
+parts: sent Packets sent per round trip
+in: rwnd=40; capacity=12; rounds=10 => [1,2,4,8,16,8,9,10,11,12]
+in: rwnd=6; capacity=12; rounds=8 => [1,2,4,6,6,6,6,6]
+labels: Network is the limit | Receiver is the limit
+check: int(rwnd,1,64)&&int(capacity,2,64)&&int(rounds,1,14) || 'Use rwnd 1 to 64, capacity 2 to 64 and 1 to 14 rounds'
+view: row('limits',[cwnd??1,rwnd,capacity],{bars:true,max:40,lab:i=>['cwnd','rwnd','network'][i],c:i=>i===2?'dim':[cwnd,rwnd][i]===Math.min(cwnd??1,rwnd)?'on':'win',note:'packets. The smaller of cwnd and rwnd wins'}), row('sent',sent,{bars:true,max:20,line:capacity,note:'dashed line: what the network can carry',c:(i,v)=>v>capacity?'bad':i===sent.length-1?'on':'ok',lab:i=>i+1})
+call: transfer(rwnd, capacity, rounds)
+code:
+function transfer(rwnd: number, capacity: number, rounds: number): number[] {
+  const sent: number[] = [];
+  let cwnd = 1;       // the sender's guess at what the network can carry
+  let threshold = 16; // below this, grow quickly   //! capacity=capacity;
+  for (let round = 1; round <= rounds; round++) {
+    const window = Math.min(cwnd, rwnd);
+    sent.push(window);   //@ Round ${round}: send ${window} packet(s). ${cwnd<=rwnd?'cwnd ('+cwnd+') is the smaller limit, so congestion control decides.':'rwnd ('+rwnd+') is the smaller limit, so the receiver decides.'}
+    if (window > capacity) {
+      threshold = Math.max(2, Math.floor(cwnd / 2));
+      cwnd = threshold;   //@ ${window} is more than the network can carry (${capacity}), so packets are lost. Halve cwnd to ${cwnd}.
+    } else if (window < cwnd) {
+      continue;   //< No loss, but the receiver is the limit. Growing cwnd would not help.
+    } else if (cwnd < threshold) {
+      cwnd *= 2;   //@ No loss and still below the threshold: double cwnd to ${cwnd}. This is slow start.
+    } else {
+      cwnd += 1;   //@ No loss, but close to the last known limit: grow by one, to ${cwnd}.
+    }
+  }
+  return sent;   //< Sent ${sent.reduce((a,b)=>a+b,0)} packets in ${rounds} round trips.
+}
+=== lb-algorithms | Networking | Load balancing algorithms
+naive: Give every client one server's address. That server fills up while the others sit idle.
+idea: A load balancer picks a server for each request. Round robin just takes turns. Least connections looks at how busy each server is. IP hash always sends the same client to the same server.
+use: Round robin: servers and requests are alike | Least connections: requests vary in length, or connections stay open (WebSockets, SSE) | IP hash: a client must keep reaching the same server
+gain: Even load, no idle servers | Add servers to handle more traffic, and skip the ones that fail health checks.
+cost: One more hop | The balancer adds a little latency and must itself be redundant.
+nums: Round robin ignores load | Least connections tracks open connections | IP hash gives stickiness but can pile up
+trap: Stickiness hides server-side state. If a cart lives in one server's memory, it dies with that server. Keep sessions in Redis or a database so that any server can answer.
+say: "Round robin for stateless HTTP. For WebSockets I would use least connections, because connections live for hours and pile up unevenly."
+also: l4-l7, vip-failover, consistent-hashing
+map: lb 0 1 Balancer | s0 1.6 0 Server_0 | s1 1.6 1 Server_1 | s2 1.6 2 Server_2
+links: lb>s0 lb>s1 lb>s2
+vars: tick client length pick
+helpers: hash
+pick: algorithm=round robin,least connections,ip hash
+in: algorithm="round robin"; requests=[["ana",9],["ben",1],["cat",1],["ana",9],["ben",1],["cat",1],["ana",9]] => [0,1,2,0,1,2,0]
+in: algorithm="least connections"; requests=[["ana",9],["ben",1],["cat",1],["ana",9],["ben",1],["cat",1],["ana",9]] => [0,1,1,1,2,2,2]
+in: algorithm="ip hash"; requests=[["ana",9],["ben",1],["cat",1],["ana",9],["ben",1],["cat",1],["ana",9]] => [0,1,0,0,1,0,0]
+labels: Round robin | Least connections | IP hash
+check: requests.length<=12&&requests.every(r=>r.length===2&&/^[a-z]{1,8}$/.test(r[0])&&int(r[1],1,20)) || 'Write each request as ["name", length], with length 1 to 20. Use at most 12'
+view: arch(T,{gx:150,s:id=>id==='lb'?algorithm:(servers?servers[+id[1]].length:0)+' open'}), items('requests',requests,{t:r=>r[0]+' '+r[1],c:(r,i)=>i===tick?'on':i<tick?'dim':'',note:'client and how many ticks it stays connected'}), row('open connections',servers?servers.map(s=>s.length):[0,0,0],{bars:true,max:4,lab:i=>'server '+i,c:i=>i===pick?'on':'win'})
+setup: T.algo=algorithm;
+call: balance(algorithm, requests)
+code:
+function balance(algorithm: string, requests: [string, number][]): number[] {
+  const servers: number[][] = [[], [], []]; // end times of open connections
+  const picks: number[] = [];
+  requests.forEach(([client, length], tick) => {
+    servers.forEach((open, s) => { servers[s] = open.filter(end => end > tick); });
+    let pick: number;
+    if (algorithm === 'round robin') {
+      pick = tick % servers.length;   //@ [lb>s${pick}:${client}] Round robin: take turns. Next is server ${pick}, however busy it is.
+    } else if (algorithm === 'least connections') {
+      const counts = servers.map(open => open.length);
+      pick = counts.indexOf(Math.min(...counts));   //@ [lb>s${pick}:${client}] Least connections: the counts are ${counts.join(', ')}, so server ${pick} has the fewest.
+    } else {
+      pick = hash(client) % servers.length;   //@ [lb>s${pick}:${client}] IP hash: hash("${client}") gives server ${pick}, every time.
+    }
+    servers[pick].push(tick + length);   //@ Server ${pick} now has ${servers[pick].length} open connection(s).
+    picks.push(pick);
+  });
+  return picks;   //< Open at the end: ${servers.map((s,i)=>'server '+i+' has '+s.length).join(', ')}.
+}
+=== l4-l7 | Networking | Layer 4 and layer 7 load balancers
+naive: Treat "load balancer" as one thing. The two kinds can make different decisions because they see different data.
+idea: A layer 4 balancer sees IP addresses and ports. It picks a server once, when the connection opens, and every byte on that connection goes there. A layer 7 balancer ends the client's connection itself, reads each HTTP request, and can send each one somewhere different.
+use: Layer 4: long-lived connections such as WebSockets, or raw speed | Layer 7: route by path, header or cookie
+gain: Speed or smart routing | Layer 4 does very little per packet. Layer 7 can route on anything in the request.
+cost: Blind, or slower | Layer 4 cannot see paths. Layer 7 spends CPU reading requests and keeps two connections.
+nums: AWS NLB = layer 4 | AWS ALB, NGINX, Envoy = layer 7
+trap: Many layer 7 balancers do support WebSockets today, AWS ALB included. "WebSockets need layer 4" is a safe default to give in an interview, not a hard rule.
+say: "Layer 7 in front of the HTTP API so I can route by path, layer 4 in front of the WebSocket servers."
+also: lb-algorithms, ws-heartbeat, dsr
+map: client 0 1 Client user | lb 1.25 1 Balancer | api 2.5 0 API | img 2.5 1 Images | pay 2.5 2 Payments
+links: client>lb lb>api lb>img lb>pay
+vars: path server
+helpers: hash
+parts: routes Path rules
+pick: layer=4,7
+in: layer=4; requests=["/api/cart","/img/hat.png","/pay/card"] => ["pay","pay","pay"]
+in: layer=7; requests=["/api/cart","/img/hat.png","/pay/card"] => ["api","img","pay"]
+labels: Layer 4 | Layer 7
+check: requests.length<=8&&requests.every(r=>/^\/(api|img|pay)(\/[\w.]*)?$/.test(r)) || 'Start each path with /api, /img or /pay. Use at most 8'
+view: arch(T,{s:id=>id==='lb'?'layer '+layer:''}), items('requests on one connection',requests,{c:(r)=>r===path?'on':''}), layer===7&&routes&&kv('routes',routes,{hot:server}), tbl('what the balancer can see',[['k','field'],['v','value'],['see','layer '+layer]],[{k:'IP and port',v:'198.51.100.7:51000',see:'yes'},{k:'path',v:path||'/…',see:layer===7?'yes':'no'},{k:'cookies, headers',v:'…',see:layer===7?'yes':'no'}],{c:r=>r.see==='yes'?'ok':'dim'})
+call: route(layer, requests)
+code:
+function route(layer: number, requests: string[]): string[] {
+  const routes: Record<string, string> = { api: '/api', img: '/img', pay: '/pay' };
+  const names = Object.keys(routes);
+  const targets: string[] = [];
+  if (layer === 4) {
+    const server = names[hash('198.51.100.7:51000') % names.length];   //@ [client>lb:SYN; lb>${server}:SYN] The connection opens. Layer 4 sees only the address and port, and picks ${server} for the whole connection.
+    for (const path of requests) {
+      targets.push(server);   //@ [client>lb:bytes; lb>${server}:bytes] ${path} goes to ${server} too. The balancer forwards bytes without reading the path.
+    }
+    return targets;   //< One connection, one server. Fine for a WebSocket, wrong if the services differ.
+  }
+  for (const path of requests) {
+    const server = names.find(name => path.startsWith(routes[name]))!;
+    targets.push(server);   //@ [client>lb:GET ${path}; lb>${server}:GET] Layer 7 reads the request, matches ${routes[server]}, and forwards it to ${server}.
+  }
+  return targets;   //< Same client connection, but each request went to the service that owns its path.
+}
+=== dsr | Networking | Direct server return
+naive: Pass both directions through the balancer. It then has to carry every response byte.
+idea: The request still goes through the load balancer, which picks a server. The server then replies straight to the client, using the balancer's IP address as the source. Responses are usually far bigger than requests, so the balancer carries only a small share of the traffic.
+use: Video, downloads and other large responses | The balancer's bandwidth is the bottleneck
+gain: Balancer carries requests only | Its bandwidth stops being the limit on responses.
+cost: No layer 7 features | The balancer never sees the response, so it cannot end TLS, compress, or retry.
+nums: A video request is about 1 KB, a segment is thousands
+trap: It is the response that skips the balancer, not the request. If requests skipped it, nothing would be balanced.
+say: "Requests go in through the balancer, responses go straight out from the server."
+also: l4-l7, vip-failover
+map: client 0 0 Client user | lb 1.3 0 Balancer | server 1.3 1 Server
+links: client>lb lb>server server>client
+vars: i through
+pick: mode=normal,dsr
+in: mode="normal"; requests=2; requestKB=1; responseKB=900 => 1802
+in: mode="dsr"; requests=2; requestKB=1; responseKB=900 => 2
+labels: Normal | Direct server return
+check: int(requests,1,5)&&int(requestKB,1,999)&&int(responseKB,1,9999) || 'Use 1 to 5 requests, a request of 1 to 999 KB and a response of 1 to 9999 KB'
+view: arch(T,{gx:165,s:id=>id==='lb'?through+' KB carried':''}), row('carried by the balancer',[T.inn||0,T.out||0],{bars:true,max:requests*responseKB,lab:i=>['requests','responses'][i],c:i=>i?'bad':'ok',note:'KB'})
+call: serve(mode, requests, requestKB, responseKB)
+code:
+function serve(mode: string, requests: number, requestKB: number, responseKB: number): number {
+  let through = 0; // KB carried by the balancer
+  for (let i = 1; i <= requests; i++) {
+    through += requestKB;   //! T.inn=(T.inn||0)+requestKB;   //@ [client>lb:${requestKB} KB; lb>server:${requestKB} KB] Request ${i} goes through the balancer in both modes. It has to: that is where the server is chosen.
+    if (mode === 'normal') {
+      through += responseKB;   //! T.out=(T.out||0)+responseKB;   //@ [server>lb:${responseKB} KB; lb>client:${responseKB} KB] The response comes back through the balancer, all ${responseKB} KB of it.
+    } else {
+      // The server answers from the shared IP address, so the client accepts it   //@ [server>client:${responseKB} KB] The server sends ${responseKB} KB straight to the client. The balancer never sees it.
+    }
+  }
+  return through;   //< The balancer carried ${through} KB for ${requests*(requestKB+responseKB)} KB of traffic.
+}
+=== vip-failover | Networking | Load balancer failover with a virtual IP
+naive: Run one load balancer. When it dies, every healthy server behind it is unreachable.
+idea: Two balancers share one virtual IP, and only the active one answers for it. The backup listens for heartbeats. When several go missing, it announces that the virtual IP now lives at its own MAC address. Routers update their tables and traffic moves, while clients keep using the same IP.
+use: Removing the balancer as a single point of failure | Any active and passive pair on one network
+gain: Same address, new machine | Clients and DNS do not change.
+cost: An idle spare | The backup does nothing most of the time, and open TCP connections drop at the switch.
+nums: Failover typically takes a few seconds | Cloud balancers handle this for you behind a DNS name
+trap: A short timeout can make the backup take over while the primary is still alive. Both then claim the address, which is called split brain.
+say: "Two balancers in an active and passive pair sharing a virtual IP, so the balancer itself is not a single point of failure."
+also: packet-hops, failover, lb-algorithms
+map: router 0 0.5 Router | primary 1.4 0 Primary_LB | backup 1.4 1 Backup_LB
+links: router>primary router>backup primary>backup
+vars: tick missed
+parts: arp ARP table (who has the IP?)
+in: failsAt=3; timeout=2; ticks=6 => ["primary","primary","nobody","backup","backup","backup"]
+in: failsAt=9; timeout=2; ticks=4 => ["primary","primary","primary","primary"]
+labels: Primary dies at tick 3 | No failure
+check: int(failsAt,1,20)&&int(timeout,1,5)&&int(ticks,1,10) || 'Use failsAt 1 to 20, timeout 1 to 5 and 1 to 10 ticks'
+view: arch(T,{gx:160,s:id=>id==='backup'?'missed '+(missed||0):''}), arp&&kv('arp',arp), served&&items('requests answered by',served,{c:v=>v==='nobody'?'bad':'ok'})
+call: watch(failsAt, timeout, ticks)
+code:
+function watch(failsAt: number, timeout: number, ticks: number): string[] {
+  const arp: Record<string, string> = { '10.0.0.1': 'mac of primary' };
+  const served: string[] = [];
+  let missed = 0;
+  for (let tick = 1; tick <= ticks; tick++) {
+    const alive = tick < failsAt;   //! if(!alive)T.down=['primary'];
+    if (alive) {
+      missed = 0;   //@ [primary>backup:heartbeat] Tick ${tick}: the primary says it is alive. The backup does nothing.
+    } else {
+      missed++;   //@ [primary!backup:no heartbeat] Tick ${tick}: no heartbeat. The backup has now missed ${missed}.
+    }
+    if (missed === timeout) {
+      arp['10.0.0.1'] = 'mac of backup'; // gratuitous ARP   //@ [backup>router:10.0.0.1 is me] ${missed} missed in a row. The backup announces that 10.0.0.1 now belongs to its MAC address.
+    }
+    const owner = arp['10.0.0.1'] === 'mac of backup' ? 'backup' : 'primary';
+    served.push(owner === 'primary' && !alive ? 'nobody' : owner);   //@ [router${owner==='primary'&&!alive?'!':'>'}${owner}:request] A request for 10.0.0.1 goes to the ${owner}. ${served[served.length-1]==='nobody'?'It is dead, so the request fails.':'It is answered.'}
+  }
+  return served;   //< ${served.filter(s=>s==='nobody').length} request(s) failed during the switch.
+}
+=== client-push | Real-time updates | Polling, long polling and server push
+naive: Refresh the page. That is polling with a very long interval.
+idea: Plain HTTP only lets the client ask. Polling asks on a timer. Long polling asks once and the server holds the request until there is news. With server-sent events or a WebSocket the channel stays open, so news leaves the moment it happens.
+use: Polling: a delay of a few seconds is fine | Long polling: near real time, updates are rare | SSE: frequent updates, server to client only | WebSocket: both sides send often
+gain: Push: one-way latency | An open channel delivers in the time it takes to cross the network once.
+cost: Push: open connections | Servers hold state for every client, and proxies must support streaming.
+nums: 1M clients polling every 10 s = 100K requests per second | Long polls are often held for 15 to 30 s
+trap: Long polling suffers when updates come in bursts. The second update must wait for the first response to arrive and a new request to come back.
+say: "I would start with polling, because a 5 second delay is fine here. If it must be instant and is one-way, SSE. WebSockets only if clients also send often."
+also: sse-resume, ws-heartbeat, pubsub-routing
+vars: at sentAt open delay
+pick: mode=polling,long polling,push
+in: mode="polling"; updates=[0,10,900]; oneWay=100; pollEvery=1000 => [200,190,300]
+in: mode="long polling"; updates=[0,10,900]; oneWay=100; pollEvery=1000 => [100,290,100]
+in: mode="push"; updates=[0,10,900]; oneWay=100; pollEvery=1000 => [100,100,100]
+labels: Polling every second | Long polling | SSE or WebSocket
+check: updates.length<=6&&updates.every((u,i)=>int(u,0,5000)&&(!i||u>updates[i-1]))&&int(oneWay,1,500)&&int(pollEvery,2*oneWay,5000) || 'Use up to 6 rising update times (0 to 5000 ms), oneWay 1 to 500, and pollEvery at least twice oneWay'
+view: lanes('timeline',[['update',updates.map(u=>[u,null,'',at===u?'on':''])],['server sends',(T.sent||[]).map(s=>[s[0],s[0]+oneWay,'',s[1]===at?'on':'cmp'])],['client has it',(T.sent||[]).map(s=>[s[0]+oneWay,null,'',s[1]===at?'on':'ok'])]],{lo:0,hi:Math.max(...updates)+(mode==='polling'?pollEvery:0)+4*oneWay,unit:'ms'}), delays&&row('delay',delays,{bars:true,max:300,lab:i=>'update '+(i+1),c:i=>i===delays.length-1?'on':'ok',note:'ms from happening to arriving'})
+call: deliver(mode, updates, oneWay, pollEvery)
+code:
+function deliver(mode: string, updates: number[], oneWay: number, pollEvery: number): number[] {
+  const delays: number[] = [];
+  let sentAt = -1; // when the server last answered
+  let open = 0;    // long polling: when a request is next waiting   //! T.sent=[];
+  for (const at of updates) {   //@ An update happens at ${at} ms.
+    if (mode === 'polling') {
+      const polls = Math.max(0, Math.ceil((at - oneWay) / pollEvery));
+      sentAt = oneWay + polls * pollEvery;   //! T.sent.push([sentAt,at]);   //@ The server can only answer when the next poll reaches it, at ${sentAt} ms.
+    } else if (mode === 'long polling') {
+      if (at > sentAt) {
+        sentAt = Math.max(at, open);
+        open = sentAt + 2 * oneWay;   //! T.sent.push([sentAt,at]);   //@ ${sentAt===at?'A request is already waiting, so the server answers at once.':'No request is waiting: the client is still getting the last answer. The server must hold this until '+sentAt+' ms.'} The next request arrives at ${open} ms.
+      }
+    } else {
+      sentAt = at;   //! T.sent.push([sentAt,at]);   //@ The channel is open, so the server sends it at once.
+    }
+    const delay = sentAt + oneWay - at;
+    delays.push(delay);   //@ The client has it at ${sentAt+oneWay} ms, ${delay} ms after it happened.
+  }
+  return delays;   //< The worst delay was ${Math.max(...delays)} ms.
+}
+=== sse-resume | Real-time updates | SSE reconnects without losing events
+naive: Reconnect and carry on from now. Anything sent while the client was away is gone.
+idea: SSE is one long HTTP response that the server keeps adding to. Every event carries an id. When the connection drops, the browser reconnects by itself and sends the last id it saw. The server replays everything after that id, then goes on live.
+use: Notifications, live scores, dashboards | Streaming AI answers word by word | Writes can go over normal HTTP requests
+gain: Reconnects by itself | The browser's EventSource object handles the retry and the last id.
+cost: Server keeps history | It must store recent events in order to replay them.
+nums: SSE connections are often cut after 30 to 60 s, so plan for reconnects
+trap: Some proxies hold back the response until it is complete. The stream then arrives all at once at the end, which is hard to debug.
+say: "SSE, because updates only flow one way. Clients reconnect with Last-Event-ID, so I keep the last few minutes of events."
+also: client-push, pubsub-routing
+actors: client Client | server Server
+vars: id lastId online
+parts: log Server's event log; got Client has
+in: events=["goal","card","goal","sub","end"]; dropAfter=2; backAt=5 => ["goal","card","goal","sub","end"]
+in: events=["goal","card","goal"]; dropAfter=9; backAt=10 => ["goal","card","goal"]
+labels: Drops after event 2 | Never drops
+check: events.length>=1&&events.length<=7&&events.every(e=>/^[a-z]{1,8}$/.test(e))&&int(dropAfter,1,20)&&int(backAt,dropAfter+1,20) || 'Use 1 to 7 short words, and a backAt later than dropAfter'
+view: seq(T,{n:9}), log&&items('log',log,{t:e=>e.id+' '+e.text}), got&&items('got',got,{c:()=>'ok'})
+call: stream(events, dropAfter, backAt)
+code:
+function stream(events: string[], dropAfter: number, backAt: number): string[] {
+  const log: { id: number; text: string }[] = []; // kept by the server
+  const got: string[] = [];
+  let lastId = 0; // kept by the browser
+  let online = true;   //@ [client>server:GET /events] One ordinary HTTP request. The server keeps the response open.
+  events.forEach((text, i) => {
+    const id = i + 1;
+    log.push({ id, text });   //@ Event ${id} ("${text}") happens. The server adds it to its log.
+    if (id === backAt) {
+      online = true;
+      const missed = log.filter(e => e.id > lastId && e.id < id);   //@ [client>server:Last-Event-ID: ${lastId}] The browser reconnects and says the last id it saw was ${lastId}.
+      for (const e of missed) {
+        got.push(e.text);
+        lastId = e.id;   //@ [server>client:id ${e.id} ${e.text}] The server replays event ${e.id}, which the client missed.
+      }
+    }
+    if (online) {
+      got.push(text);
+      lastId = id;   //@ [server>client:id ${id} ${text}] Sent on the open connection. The browser remembers id ${id}.
+    } else {
+      // Nobody is listening   //@ [server!client:id ${id} ${text}] The connection is down, so this event does not arrive.
+    }
+    if (id === dropAfter) {
+      online = false;   //@ The connection drops. The client still remembers id ${lastId}.
+    }
+  });
+  return got;   //< The client has ${got.length} of ${events.length} events, in order.
+}
+=== ws-heartbeat | Real-time updates | WebSocket heartbeats and sequence numbers
+naive: Trust the socket. A dead mobile connection can look open for minutes, because TCP only notices when something fails to send.
+idea: The server pings on a timer and closes the socket if no pong comes back. That finds dead connections. Each ping also carries the number of the latest message for that user. If the client's own number is lower, it missed something and asks for a sync.
+use: Chat, games, shared editing | Any connection that stays open and must not fail silently
+gain: Bounded detection | A dead connection or a lost message is found within one interval plus the pong timeout.
+cost: Constant small traffic | 200M clients pinged every 10 s is 20M pings per second.
+nums: Ping every 10 to 30 s | Wait about 5 s for the pong | 10 s + 5 s = found within 15 s
+trap: A heartbeat alone shows that the pipe works. It does not show that every message arrived. You need the sequence number for that.
+say: "Heartbeats find dead sockets, and I put the user's latest sequence number in the ping so that the client also notices lost messages."
+also: client-push, whatsapp, pubsub-routing
+actors: client Client | server Chat_server
+vars: serverSeq clientSeq
+parts: inbox Undelivered messages
+in: events=["message","lost message","ping","message","cut","ping"] => ["delivered","lost","sync 1","delivered","","closed"]
+in: events=["message","ping","ping"] => ["delivered","ok","ok"]
+labels: Lost message, then a dead socket | All healthy
+check: opsOk(events,/^(message|lost message|ping|cut)$/,10) || 'Use up to 10 of: "message", "lost message", "ping", "cut"'
+view: ops(events,T), seq(T,{n:7}), kv('counters',{'server has sent':serverSeq??0,'client has seen':clientSeq??0},{c:()=>(serverSeq??0)!==(clientSeq??0)?'bad':'ok'}), inbox&&items('inbox',inbox)
+call: chat(events)
+code:
+function chat(events: string[]): string[] {
+  let serverSeq = 0, clientSeq = 0, alive = true;
+  let inbox: number[] = []; // stored until the client confirms
+  return events.map((event, n) => {   //! T.i=n;
+    if (event === 'cut') {
+      alive = false;   //@ The phone goes into a tunnel. Neither side is told, so the socket still looks open.
+      return '';
+    }
+    if (event === 'ping') {
+      if (!alive) {
+        return 'closed';   //< [server!client:ping, latest ${serverSeq}] No pong within the timeout. The server closes the socket, and the client will reconnect and sync.
+      }
+      if (clientSeq < serverSeq) {   //@ [server>client:ping, latest ${serverSeq}] The ping says the latest message is ${serverSeq}. The client has ${clientSeq}.
+        const missed = inbox.length;
+        clientSeq = serverSeq;
+        inbox = [];   //@ [client>server:sync from ${clientSeq-missed}; server>client:${missed} missed] The client asks for what it missed and gets it from the inbox.
+        return 'sync ' + missed;
+      }
+      return 'ok';   //< [client>server:pong] The numbers match. Nothing is missing.
+    }
+    serverSeq++;
+    inbox.push(serverSeq);   //@ Message ${serverSeq} is stored in the inbox before it is sent.
+    if (event === 'lost message' || !alive) {
+      return 'lost';   //< [server!client:message ${serverSeq}] It never arrives. Neither side knows yet.
+    }
+    clientSeq = serverSeq;
+    inbox = inbox.filter(seq => seq !== serverSeq);   //@ [server>client:message ${serverSeq}; client>server:ack ${serverSeq}] Delivered and confirmed, so it leaves the inbox.
+    return 'delivered';
+  });
+}
+=== pubsub-routing | Real-time updates | Finding the right server with pub/sub
+naive: Assume that everyone is connected to the same server. With two servers, the one holding the message may not hold the recipient's socket.
+idea: Each connection server subscribes to a channel for every user connected to it. To reach a user, publish to that user's channel without knowing where they are. The pub/sub service passes the message to whichever server is listening, and that server writes it to the socket.
+use: Many connection servers and small messages | Clients should be able to connect to any server
+gain: Connect anywhere | Any balancer works, and the sender needs no map of who is where.
+cost: At most once | If nobody is subscribed at that moment, the message is gone.
+nums: Adds under 10 ms | Redis Pub/Sub keeps nothing on disk | Kafka is a poor fit for one topic per user: topics are too costly by the billion
+trap: Redis Pub/Sub does not store messages. Write to a database first, then publish. The publish is only the fast path.
+say: "Connection servers subscribe per user in Redis Pub/Sub. Durability comes from the inbox table, not from pub/sub."
+also: ws-heartbeat, consistent-hashing, whatsapp
+map: ana 0 0 Ana user | s1 1.2 0 Server_1 | redis 2.6 0.5 Pub/Sub cache | s2 1.2 1 Server_2 | ben 0 1 Ben user
+links: s1>redis s2>redis
+vars: user server
+parts: channels Channel and its subscriber
+in: steps=["connect ana s1","connect ben s2","send ben hi","leave ben","send ben hello?"] => [null,null,1,null,0]
+in: steps=["connect ana s1","connect ana s2","send ana hi"] => [null,null,2]
+labels: Ben goes offline | Ana on two devices
+check: opsOk(steps,/^(connect (ana|ben) s[12]|leave (ana|ben)|send (ana|ben) \S{1,8})$/,9) || 'Write "connect ana s1", "leave ana" or "send ana hi". Users: ana, ben. Servers: s1, s2'
+view: ops(steps,T), arch(T,{gx:135}), channels&&kv('channels',channels,{hot:user,t:v=>[...v].join(', ')||'nobody'})
+setup: const where=new Map();
+call: run(steps)
+code:
+function run(steps: string[]): (number | null)[] {
+  const channels = new Map<string, Set<string>>(); // user to servers
+  return steps.map((step, n) => {   //! T.i=n;
+    const [action, user, extra] = step.split(' ');
+    if (action === 'connect') {
+      if (!channels.has(user)) channels.set(user, new Set());
+      channels.get(user)!.add(extra);   //! T.links=[...T.links,extra+'>'+user];   //@ [${user}>${extra}:socket; ${extra}>redis:subscribe ${user}] ${user} connects to ${extra}, so ${extra} subscribes to ${user}'s channel.
+      return null;
+    }
+    if (action === 'leave') {
+      channels.delete(user);   //! T.links=T.links.filter(l=>!l.endsWith('>'+user));   //@ ${user} disconnects. Nobody is subscribed to that channel now.
+      return null;
+    }
+    const listeners = [...(channels.get(user) ?? [])];   //@ [s1>redis:publish ${user}] Server 1 publishes "${extra}" to ${user}'s channel. It does not know where ${user} is.
+    for (const server of listeners) {
+      // write the message to the open socket   //@ [redis>${server}:${extra}; ${server}>${user}:${extra}] ${server} is subscribed, gets the message and writes it to ${user}'s socket.
+    }
+    return listeners.length;   //< ${listeners.length ? 'Reached '+listeners.length+' connection(s).' : 'Nobody was listening, so the message is lost here. Only a copy saved in a database can bring it back.'}
+  });
+}
